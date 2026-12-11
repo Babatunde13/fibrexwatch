@@ -234,4 +234,22 @@ export type DeviceHistory = {
     onlineSessions: number
     estimatedOnlineSeconds: number
   }>
+  events: Array<{
+    occurredAt: string
+    eventType: 'joined' | 'disconnected' | 'returned'
+  }>
+  usage: {
+    available: boolean
+    reason: string
+    downloadBytes: number
+    uploadBytes: number
+    totalBytes: number
+    days: Array<{
+      date: string
+      downloadBytes: number
+      uploadBytes: number
+      totalBytes: number
+      readingCount: number
+    }>
+  }
 }

@@ -273,6 +273,14 @@ func (c *Collector) collect(ctx context.Context) error {
 			return fmt.Errorf("store connected devices: %w", err)
 		}
 	}
+	deviceCounters, err := c.adapter.DeviceCounters(ctx)
+	if err != nil && err != router.ErrCapabilityUnsupported {
+		return fmt.Errorf("collect device counters: %w", err)
+	} else if err == nil {
+		if err := c.store.RecordDeviceCounters(ctx, c.source, deviceCounters); err != nil {
+			return fmt.Errorf("store device counters: %w", err)
+		}
+	}
 	c.logger.Debug("router counters collected", "recordedAt", reading.RecordedAt)
 	return nil
 }

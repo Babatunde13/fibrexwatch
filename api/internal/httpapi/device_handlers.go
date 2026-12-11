@@ -186,6 +186,18 @@ func (a *api) deviceHistory(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": "load device history"})
 		return
 	}
+	presenceEvents, err := a.store.DevicePresenceTimeline(r.Context(), id, from, to.AddDate(0, 0, 1))
+	if err != nil {
+		a.logger.Error("load device presence timeline", "error", err)
+		writeJSON(w, 500, map[string]string{"error": "load device presence timeline"})
+		return
+	}
+	usage, err := a.store.DeviceUsageHistory(r.Context(), id, a.cfg.Timezone.String(), from, to.AddDate(0, 0, 1))
+	if err != nil {
+		a.logger.Error("load device usage history", "error", err)
+		writeJSON(w, 500, map[string]string{"error": "load device usage history"})
+		return
+	}
 	type day struct {
 		Date                   string `json:"date"`
 		FirstSeenAt            string `json:"firstSeenAt"`
@@ -199,5 +211,26 @@ func (a *api) deviceHistory(w http.ResponseWriter, r *http.Request) {
 	for _, item := range history {
 		days = append(days, day{item.Date.Format(time.DateOnly), item.FirstSeenAt.Format(time.RFC3339), item.LastSeenAt.Format(time.RFC3339), item.OnlineSamples, item.TotalSamples, item.OnlineSessions, item.OnlineSamples * int64(a.cfg.CollectionInterval.Seconds())})
 	}
-	writeJSON(w, 200, map[string]any{"deviceId": id, "from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly), "days": days})
+	type usageDay struct {
+		Date          string `json:"date"`
+		DownloadBytes int64  `json:"downloadBytes"`
+		UploadBytes   int64  `json:"uploadBytes"`
+		TotalBytes    int64  `json:"totalBytes"`
+		ReadingCount  int64  `json:"readingCount"`
+	}
+	usageDays := make([]usageDay, 0, len(usage))
+	var downloadBytes, uploadBytes int64
+	for _, item := range usage {
+		downloadBytes += item.DownloadBytes
+		uploadBytes += item.UploadBytes
+		usageDays = append(usageDays, usageDay{item.Date.Format(time.DateOnly), item.DownloadBytes, item.UploadBytes, item.DownloadBytes + item.UploadBytes, item.ReadingCount})
+	}
+	usageReason := ""
+	if len(usageDays) == 0 {
+		usageReason = "This router does not expose persistent per-device byte counters. Exact device usage requires a compatible gateway such as OpenWrt, OPNsense, or pfSense."
+	}
+	writeJSON(w, 200, map[string]any{
+		"deviceId": id, "from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly), "days": days, "events": presenceEvents,
+		"usage": map[string]any{"available": len(usageDays) > 0, "reason": usageReason, "downloadBytes": downloadBytes, "uploadBytes": uploadBytes, "totalBytes": downloadBytes + uploadBytes, "days": usageDays},
+	})
 }

@@ -100,6 +100,16 @@ type DeviceHistoryDay struct {
 	TotalSamples   int64     `json:"totalSamples"`
 	OnlineSessions int64     `json:"onlineSessions"`
 }
+type DevicePresenceEvent struct {
+	OccurredAt time.Time `json:"occurredAt"`
+	EventType  string    `json:"eventType"`
+}
+type DeviceUsageDay struct {
+	Date          time.Time `json:"-"`
+	DownloadBytes int64     `json:"downloadBytes"`
+	UploadBytes   int64     `json:"uploadBytes"`
+	ReadingCount  int64     `json:"readingCount"`
+}
 type DeviceAddress struct {
 	IPAddress   string    `json:"ipAddress"`
 	FirstSeenAt time.Time `json:"firstSeenAt"`

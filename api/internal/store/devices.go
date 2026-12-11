@@ -208,6 +208,119 @@ func (s *Store) DeviceHistory(ctx context.Context, id int64, timezone string, st
 	}
 	return items, rows.Err()
 }
+
+func (s *Store) DeviceUsageHistory(ctx context.Context, id int64, timezone string, start, end time.Time) ([]DeviceUsageDay, error) {
+	rows, err := s.db.Query(ctx, `
+		select
+			date_trunc('day',ended_at at time zone $4)::date,
+			coalesce(sum(download_bytes),0),
+			coalesce(sum(upload_bytes),0),
+			count(*)
+		from usage_intervals
+		where device_id=$1 and ended_at>$2 and ended_at<=$3
+		group by 1
+		order by 1`, id, start, end, timezone)
+	if err != nil {
+		return nil, fmt.Errorf("query device usage history: %w", err)
+	}
+	defer rows.Close()
+	items := []DeviceUsageDay{}
+	for rows.Next() {
+		var item DeviceUsageDay
+		if err := rows.Scan(&item.Date, &item.DownloadBytes, &item.UploadBytes, &item.ReadingCount); err != nil {
+			return nil, fmt.Errorf("scan device usage history: %w", err)
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+type devicePresenceSample struct {
+	RecordedAt time.Time
+	Online     bool
+}
+
+func (s *Store) DevicePresenceTimeline(ctx context.Context, id int64, start, end time.Time) ([]DevicePresenceEvent, error) {
+	var knownOnlineBefore bool
+	if err := s.db.QueryRow(ctx, `
+		select exists(select 1 from device_readings where device_id=$1 and recorded_at<$2 and online)`,
+		id, start).Scan(&knownOnlineBefore); err != nil {
+		return nil, fmt.Errorf("query prior device presence: %w", err)
+	}
+	rows, err := s.db.Query(ctx, `
+		with samples as (
+			(select recorded_at,online from device_readings
+			 where device_id=$1 and recorded_at<$2 order by recorded_at desc limit 1)
+			union all
+			(select recorded_at,online from device_readings
+			 where device_id=$1 and recorded_at>=$2 and recorded_at<$3)
+		)
+		select recorded_at,online from samples order by recorded_at`, id, start, end)
+	if err != nil {
+		return nil, fmt.Errorf("query device presence samples: %w", err)
+	}
+	defer rows.Close()
+	samples := []devicePresenceSample{}
+	for rows.Next() {
+		var sample devicePresenceSample
+		if err := rows.Scan(&sample.RecordedAt, &sample.Online); err != nil {
+			return nil, fmt.Errorf("scan device presence sample: %w", err)
+		}
+		samples = append(samples, sample)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return derivePresenceEvents(samples, knownOnlineBefore, start), nil
+}
+
+func derivePresenceEvents(samples []devicePresenceSample, knownOnline bool, rangeStart time.Time) []DevicePresenceEvent {
+	const stableSamples = 2
+	events := []DevicePresenceEvent{}
+	stableKnown := false
+	stableOnline := false
+	candidateOnline := false
+	candidateCount := 0
+	var candidateAt time.Time
+
+	for _, sample := range samples {
+		if !stableKnown || sample.Online != stableOnline {
+			if candidateCount == 0 || candidateOnline != sample.Online {
+				candidateOnline = sample.Online
+				candidateCount = 1
+				candidateAt = sample.RecordedAt
+			} else {
+				candidateCount++
+			}
+			if candidateCount < stableSamples {
+				continue
+			}
+			wasKnown := stableKnown
+			stableKnown = true
+			stableOnline = candidateOnline
+			candidateCount = 0
+			if candidateAt.Before(rangeStart) {
+				if stableOnline {
+					knownOnline = true
+				}
+				continue
+			}
+			if stableOnline {
+				eventType := "joined"
+				if knownOnline || wasKnown {
+					eventType = "returned"
+				}
+				events = append(events, DevicePresenceEvent{OccurredAt: candidateAt, EventType: eventType})
+				knownOnline = true
+			} else if wasKnown || knownOnline {
+				events = append(events, DevicePresenceEvent{OccurredAt: candidateAt, EventType: "disconnected"})
+			}
+			continue
+		}
+		candidateCount = 0
+	}
+	return events
+}
 func (s *Store) RecordDevices(ctx context.Context, devices []router.Device, recordedAt time.Time) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -258,4 +371,68 @@ func (s *Store) RecordDevices(ctx context.Context, devices []router.Device, reco
 		return fmt.Errorf("commit device transaction: %w", err)
 	}
 	return nil
+}
+
+// RecordDeviceCounters stores cumulative per-client counters and converts them
+// into exact usage intervals. Adapters without this capability never call it.
+func (s *Store) RecordDeviceCounters(ctx context.Context, source string, counters []router.DeviceTrafficCounters) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin device counter transaction: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	for _, counter := range counters {
+		var deviceID int64
+		if err := tx.QueryRow(ctx, `select id from devices where mac_address=$1`, counter.MACAddress).Scan(&deviceID); err != nil {
+			if isNoRows(err) {
+				continue
+			}
+			return fmt.Errorf("find counter device: %w", err)
+		}
+		var previousAt time.Time
+		var previousDownload, previousUpload uint64
+		err := tx.QueryRow(ctx, `
+			select recorded_at,download_total_bytes,upload_total_bytes
+			from device_readings
+			where device_id=$1 and download_total_bytes is not null and upload_total_bytes is not null
+			order by recorded_at desc limit 1 for update`, deviceID).
+			Scan(&previousAt, &previousDownload, &previousUpload)
+		if err != nil && !isNoRows(err) {
+			return fmt.Errorf("select previous device counter: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			insert into device_readings (device_id,recorded_at,download_total_bytes,upload_total_bytes,online)
+			values ($1,$2,$3,$4,true)
+			on conflict (device_id,recorded_at) do update set
+				download_total_bytes=excluded.download_total_bytes,
+				upload_total_bytes=excluded.upload_total_bytes`, deviceID, counter.RecordedAt, counter.DownloadBytes, counter.UploadBytes); err != nil {
+			return fmt.Errorf("insert device counter: %w", err)
+		}
+		if previousAt.IsZero() || !counter.RecordedAt.After(previousAt) {
+			continue
+		}
+		download, upload := deviceCounterDelta(previousDownload, previousUpload, counter.DownloadBytes, counter.UploadBytes)
+		if _, err := tx.Exec(ctx, `
+			insert into usage_intervals
+				(device_id,started_at,ended_at,download_bytes,upload_bytes,estimated,source)
+			values ($1,$2,$3,$4,$5,false,$6)`, deviceID, previousAt, counter.RecordedAt, download, upload, source); err != nil {
+			return fmt.Errorf("insert device usage interval: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit device counter transaction: %w", err)
+	}
+	return nil
+}
+
+func deviceCounterDelta(previousDownload, previousUpload, currentDownload, currentUpload uint64) (uint64, uint64) {
+	download := currentDownload
+	upload := currentUpload
+	if currentDownload >= previousDownload {
+		download -= previousDownload
+	}
+	if currentUpload >= previousUpload {
+		upload -= previousUpload
+	}
+	return download, upload
 }
