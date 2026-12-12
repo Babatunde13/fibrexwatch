@@ -2,11 +2,13 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { Alert, Badge, Button, NumberInput, Select, TextInput } from '@mantine/core'
 import { IconAlertTriangle, IconCalendarTime, IconPlayerStop } from '@tabler/icons-react'
 import { cancelMaintenance, createMaintenance, getMaintenance } from '../api'
+import { useRole } from '../role'
 import type { MaintenanceState } from '../types'
 
 const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 
 export function MaintenancePanel() {
+  const { canAdmin } = useRole()
   const [state, setState] = useState<MaintenanceState | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -137,6 +139,7 @@ export function MaintenancePanel() {
           variant="default"
           size="compact-sm"
           loading={saving}
+          disabled={!canAdmin}
           onClick={() => void createQuickWindow(30)}
         >
           30 min
@@ -145,6 +148,7 @@ export function MaintenancePanel() {
           variant="default"
           size="compact-sm"
           loading={saving}
+          disabled={!canAdmin}
           onClick={() => void createQuickWindow(60)}
         >
           1 hour
@@ -153,6 +157,7 @@ export function MaintenancePanel() {
           variant="default"
           size="compact-sm"
           loading={saving}
+          disabled={!canAdmin}
           onClick={() => void createQuickWindow(24 * 60)}
         >
           Until tomorrow
@@ -226,6 +231,7 @@ export function MaintenancePanel() {
           type="submit"
           color="dark"
           loading={saving}
+          disabled={!canAdmin}
         >
           Save window
         </Button>
@@ -250,7 +256,7 @@ export function MaintenancePanel() {
                 </span>
               )}
             </div>
-            {!window.cancelledAt && (
+            {canAdmin && !window.cancelledAt && (
               <Button
                 variant="subtle"
                 color="red"

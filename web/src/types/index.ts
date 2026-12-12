@@ -66,9 +66,45 @@ export type NotificationPreferences = {
   updatedAt: string
 }
 
-export type AlertState = {
+export type AlertReadState = {
+  /** Alerts marked read one by one. */
   readIds: string[]
+  /** Alerts marked unread after the watermark already covered them. */
+  unreadIds: string[]
+  /** "Mark all read" watermark: alerts at or before this time are read. */
+  readUpTo: string | null
+}
+
+export type AlertState = AlertReadState & {
   preferences: NotificationPreferences
+}
+
+export type AlertKind =
+  | 'collector_failed'
+  | 'plan_threshold'
+  | 'plan_projection'
+  | 'network_degraded'
+  | 'device_new'
+  | 'counter_reset'
+  | 'collection_gap'
+  | 'device_collection_failed'
+  | 'report_ready'
+
+/** An alert evaluated and stored by the worker. It is open while `resolvedAt` is null. */
+export type ServerAlert = {
+  id: number
+  source: string
+  kind: AlertKind
+  severity: 'info' | 'warning' | 'critical'
+  title: string
+  message: string
+  firstSeenAt: string
+  lastSeenAt: string
+  resolvedAt: string | null
+  maintenanceWindowId: number | null
+  /** Raised during maintenance, so it must not be notified or shown as urgent. */
+  suppressed: boolean
+  data: Record<string, unknown>
 }
 
 export type CollectorEvent = {
@@ -76,6 +112,9 @@ export type CollectorEvent = {
   occurredAt: string
   eventType: string
   message: string
+  maintenanceWindowId?: number | null
+  /** Recorded during a maintenance window, so it must not be shown as critical. */
+  suppressed?: boolean
 }
 
 export type NetworkQualityReading = {

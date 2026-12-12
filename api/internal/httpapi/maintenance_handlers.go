@@ -21,11 +21,16 @@ type maintenanceRequest struct {
 }
 
 func (a *api) maintenanceState(r *http.Request) ([]store.MaintenanceWindow, *store.MaintenanceWindow, error) {
-	windows, err := a.store.ListMaintenanceWindows(r.Context(), a.cfg.RouterAdapter, 50)
+	source := a.dataSource(r.Context())
+	windows, err := a.store.ListMaintenanceWindows(r.Context(), source, 50)
 	if err != nil {
 		return nil, nil, err
 	}
-	return windows, store.ActiveMaintenance(windows, time.Now()), nil
+	active, err := a.store.ActiveMaintenance(r.Context(), source)
+	if err != nil {
+		return nil, nil, err
+	}
+	return windows, active, nil
 }
 
 func (a *api) listMaintenance(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +52,7 @@ func (a *api) createMaintenance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	input := store.MaintenanceInput{
-		Source: a.cfg.RouterAdapter, Kind: body.Kind, Label: strings.TrimSpace(body.Label),
+		Source: a.dataSource(r.Context()), Kind: body.Kind, Label: strings.TrimSpace(body.Label),
 		StartsAt: body.StartsAt, EndsAt: body.EndsAt, Weekdays: body.Weekdays,
 		StartMinute: body.StartMinute, DurationMinutes: body.DurationMinutes,
 		Timezone: a.cfg.Timezone.String(), CreatedBy: authenticatedUsername(r),
@@ -71,7 +76,7 @@ func (a *api) cancelMaintenance(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid maintenance window id"})
 		return
 	}
-	cancelled, err := a.store.CancelMaintenanceWindow(r.Context(), a.cfg.RouterAdapter, id, authenticatedUsername(r))
+	cancelled, err := a.store.CancelMaintenanceWindow(r.Context(), a.dataSource(r.Context()), id, authenticatedUsername(r))
 	if err != nil {
 		a.logger.Error("cancel maintenance window", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "cancel maintenance window"})

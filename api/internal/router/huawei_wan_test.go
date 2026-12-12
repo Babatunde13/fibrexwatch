@@ -4,8 +4,10 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Synthetic WAN domains shaped like the TR-098 paths the ONT reports. The
@@ -294,4 +296,244 @@ func TestHuaweiAcceptWANSelectionRebaselinesAfterRepeatedRejections(t *testing.T
 	if err := adapter.acceptWANSelection(onlyFirst); err == nil {
 		t.Fatal("expected the rejection count to restart after a rebaseline")
 	}
+}
+
+// fakeWANRouter serves WAN pages, records the requested paths and advances the
+// fake clock by the configured latency during each request.
+type fakeWANRouter struct {
+	pages    map[string]string
+	status   map[string]int
+	latency  map[string]time.Duration
+	requests []string
+}
+
+// testWANStats is a WAN statistics page with an INTERNET and a TR-069 WAN.
+const testWANStats = `
+	new WanEthStats("` + testTR069WAN + `", "700", "7", "300", "3")
+	new WanEthStats("` + testInternetWAN + `", "5000", "50", "1000", "10")`
+
+func newWANTestAdapter(t *testing.T) (*HuaweiAdapter, *fakeClock, *fakeWANRouter) {
+	t.Helper()
+	fake := &fakeWANRouter{
+		pages: map[string]string{
+			huaweiWANInfoPath:      "",
+			huaweiWANListInfoPath:  testWANList,
+			huaweiWANStatsPaths[0]: testWANStats,
+			huaweiWANStatsPaths[1]: "",
+			huaweiDeviceInfoPath:   `var SysUpTime = '3600';`,
+		},
+		status:  map[string]int{},
+		latency: map[string]time.Duration{},
+	}
+	adapter, clock := newPacedTestAdapter(t, nil)
+	adapter.authenticated = true
+	adapter.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		fake.requests = append(fake.requests, r.URL.Path)
+		clock.Advance(fake.latency[r.URL.Path])
+		status := http.StatusOK
+		body, ok := fake.pages[r.URL.Path]
+		if !ok {
+			status = http.StatusNotFound
+		}
+		if override := fake.status[r.URL.Path]; override != 0 {
+			status = override
+		}
+		return &http.Response{
+			StatusCode: status, Header: make(http.Header),
+			Body: io.NopCloser(strings.NewReader(body)), Request: r,
+		}, nil
+	})
+	return adapter, clock, fake
+}
+
+// poll runs one ConnectionCounters call and returns the WAN pages it requested.
+func (f *fakeWANRouter) poll(adapter *HuaweiAdapter) (TrafficCounters, []string, error) {
+	f.requests = nil
+	counters, err := adapter.ConnectionCounters(context.Background())
+	wanPages := slices.DeleteFunc(slices.Clone(f.requests), func(path string) bool {
+		return !slices.Contains(huaweiWANPaths, path)
+	})
+	return counters, wanPages, err
+}
+
+// mustPoll polls and checks the download total and the requested WAN pages.
+func (f *fakeWANRouter) mustPoll(t *testing.T, adapter *HuaweiAdapter, download uint64, pages []string) TrafficCounters {
+	t.Helper()
+	counters, requested, err := f.poll(adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counters.DownloadBytes != download {
+		t.Fatalf("download = %d, want %d", counters.DownloadBytes, download)
+	}
+	if !slices.Equal(requested, pages) {
+		t.Fatalf("requested WAN pages = %v, want %v", requested, pages)
+	}
+	return counters
+}
+
+var testReducedWANPaths = []string{huaweiWANListInfoPath, huaweiWANStatsPaths[0]}
+
+func TestHuaweiConnectionCountersTimestampsCounterPage(t *testing.T) {
+	adapter, clock, fake := newWANTestAdapter(t)
+	fake.latency = map[string]time.Duration{
+		huaweiWANInfoPath:      2 * time.Second,
+		huaweiWANListInfoPath:  3 * time.Second,
+		huaweiWANStatsPaths[0]: 4 * time.Second,
+		huaweiWANStatsPaths[1]: 6 * time.Second,
+		huaweiDeviceInfoPath:   7 * time.Second,
+	}
+
+	start := clock.Now()
+	counters := fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+	if got := counters.RecordedAt.Sub(start); got != 7*time.Second {
+		t.Fatalf("full fetch recorded at +%s, want the counter page midpoint +7s", got)
+	}
+
+	start = clock.Now()
+	counters = fake.mustPoll(t, adapter, 5000, testReducedWANPaths)
+	if got := counters.RecordedAt.Sub(start); got != 5*time.Second {
+		t.Fatalf("reduced fetch recorded at +%s, want the counter page midpoint +5s", got)
+	}
+}
+
+func TestHuaweiConnectionCountersTimestampsLatestCounterPage(t *testing.T) {
+	adapter, clock, fake := newWANTestAdapter(t)
+	fake.pages[huaweiWANListInfoPath] = ""
+	fake.pages[huaweiWANInfoPath] = `new WanEthStats("wan.1", "1000", "10", "250", "4")`
+	fake.pages[huaweiWANStatsPaths[0]] = `new WanEthStats("wan.2", "3000", "20", "750", "8")`
+	for _, path := range huaweiWANPaths {
+		fake.latency[path] = 2 * time.Second
+	}
+
+	start := clock.Now()
+	counters := fake.mustPoll(t, adapter, 4000, huaweiWANPaths)
+	if got := counters.RecordedAt.Sub(start); got != 5*time.Second {
+		t.Fatalf("recorded at +%s, want the latest counter page midpoint +5s", got)
+	}
+}
+
+func TestHuaweiConnectionCountersRefreshesAllPagesPeriodically(t *testing.T) {
+	adapter, clock, fake := newWANTestAdapter(t)
+	fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+
+	// A second INTERNET WAN on a skipped page is found by the next full fetch.
+	fake.pages[huaweiWANStatsPaths[1]] = `
+		new WanPPP("wan.new", "4_INTERNET_R_VID_11", "INTERNET")
+		new WanEthStats("wan.new", "40", "4", "20", "2")`
+	clock.Advance(huaweiWANFullFetchInterval - time.Second)
+	fake.mustPoll(t, adapter, 5000, testReducedWANPaths)
+	clock.Advance(time.Second)
+	fake.mustPoll(t, adapter, 5040, huaweiWANPaths)
+}
+
+func TestHuaweiConnectionCountersFallsBackToFullFetch(t *testing.T) {
+	adapter, _, fake := newWANTestAdapter(t)
+	fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+
+	// The counters move to a page the reduced fetch skips.
+	fake.pages[huaweiWANStatsPaths[0]] = ""
+	fake.pages[huaweiWANStatsPaths[1]] = testWANStats
+	fake.mustPoll(t, adapter, 5000, append(slices.Clone(testReducedWANPaths), huaweiWANPaths...))
+	if adapter.wanRejections != 0 {
+		t.Fatalf("rejections = %d, want none when the full fetch has the WAN", adapter.wanRejections)
+	}
+	fake.mustPoll(t, adapter, 5000, []string{huaweiWANListInfoPath, huaweiWANStatsPaths[1]})
+}
+
+func TestHuaweiConnectionCountersRejectsAfterFullFetchMissesWAN(t *testing.T) {
+	adapter, _, fake := newWANTestAdapter(t)
+	fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+
+	fake.pages[huaweiWANStatsPaths[0]] = strings.ReplaceAll(testWANStats, testInternetWAN, "wan.other")
+	fake.pages[huaweiWANStatsPaths[1]] = `
+		new WanPPP("wan.other", "2_INTERNET_R_VID_10", "INTERNET")`
+	for rejection := 1; rejection < huaweiWANRebaselineAfter; rejection++ {
+		_, requested, err := fake.poll(adapter)
+		if err == nil || !strings.Contains(err.Error(), "missing") {
+			t.Fatalf("rejection %d: err = %v, want a missing WAN error", rejection, err)
+		}
+		if len(requested) < len(huaweiWANPaths) {
+			t.Fatalf("rejection %d judged without a full fetch: %v", rejection, requested)
+		}
+		if adapter.wanRejections != rejection {
+			t.Fatalf("rejections = %d, want %d", adapter.wanRejections, rejection)
+		}
+	}
+	fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+}
+
+func TestHuaweiConnectionCountersNeverCountsTR069FromReducedFetch(t *testing.T) {
+	everyPage := append(slices.Clone(testReducedWANPaths), huaweiWANPaths...)
+
+	t.Run("counted WAN becomes TR-069", func(t *testing.T) {
+		adapter, _, fake := newWANTestAdapter(t)
+		fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+		fake.pages[huaweiWANListInfoPath] = strings.ReplaceAll(testWANList, "INTERNET", "TR069")
+		_, requested, err := fake.poll(adapter)
+		if err == nil || !slices.Equal(requested, everyPage) {
+			t.Fatalf("err = %v, requested = %v; want an error after a full fetch", err, requested)
+		}
+	})
+	t.Run("service types disappear", func(t *testing.T) {
+		adapter, _, fake := newWANTestAdapter(t)
+		fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+		fake.pages[huaweiWANListInfoPath] = ""
+		_, requested, err := fake.poll(adapter)
+		if err == nil || !slices.Equal(requested, everyPage) {
+			t.Fatalf("err = %v, requested = %v; want an error after a full fetch", err, requested)
+		}
+	})
+	t.Run("TR-069 WAN appears next to an untyped WAN", func(t *testing.T) {
+		adapter, _, fake := newWANTestAdapter(t)
+		fake.pages[huaweiWANListInfoPath] = ""
+		fake.pages[huaweiWANStatsPaths[0]] = `new WanEthStats("` + testInternetWAN + `", "5000", "50", "1000", "10")`
+		fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+		fake.mustPoll(t, adapter, 5000, testReducedWANPaths)
+		fake.pages[huaweiWANListInfoPath] = testWANList
+		fake.pages[huaweiWANStatsPaths[0]] = testWANStats
+		fake.mustPoll(t, adapter, 5000, everyPage)
+	})
+}
+
+func TestHuaweiConnectionCountersReloginResetsWANPages(t *testing.T) {
+	adapter, _, fake := newWANTestAdapter(t)
+	fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+	fake.mustPoll(t, adapter, 5000, testReducedWANPaths)
+
+	pages := adapter.client.Transport
+	adapter.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := ""
+		switch r.URL.Path {
+		case "/asp/GetRandCount.asp":
+			body = strings.Repeat("a", 32)
+		case "/login.cgi", "/index.asp":
+		default:
+			return pages.RoundTrip(r)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK, Header: make(http.Header),
+			Body: io.NopCloser(strings.NewReader(body)), Request: r,
+		}, nil
+	})
+	if err := adapter.reauthenticate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+}
+
+func TestHuaweiConnectionCountersReducedFetchErrorFailsPoll(t *testing.T) {
+	adapter, _, fake := newWANTestAdapter(t)
+	fake.mustPoll(t, adapter, 5000, huaweiWANPaths)
+
+	fake.status[huaweiWANStatsPaths[0]] = http.StatusInternalServerError
+	_, requested, err := fake.poll(adapter)
+	if err == nil || !slices.Equal(requested, testReducedWANPaths) {
+		t.Fatalf("err = %v, requested = %v; want an error without a full fetch", err, requested)
+	}
+	if adapter.wanRejections != 0 {
+		t.Fatalf("rejections = %d, want none for a failed request", adapter.wanRejections)
+	}
+	delete(fake.status, huaweiWANStatsPaths[0])
+	fake.mustPoll(t, adapter, 5000, testReducedWANPaths)
 }

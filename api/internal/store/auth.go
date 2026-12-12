@@ -10,8 +10,51 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+// Role is an account's authorization level. Roles are ordered: owner > admin > viewer.
+type Role string
+
+const (
+	// RoleViewer can read every dashboard and manage only its own alert state.
+	RoleViewer Role = "viewer"
+	// RoleAdmin can also change devices, settings and trigger collections or scans.
+	RoleAdmin Role = "admin"
+	// RoleOwner can also write to the router, delete devices forever and export backups.
+	RoleOwner Role = "owner"
+)
+
+// ErrInvalidRole is returned when a role name is not owner, admin or viewer.
+var ErrInvalidRole = errors.New("role must be one of owner, admin or viewer")
+
+// ParseRole validates a role name.
+func ParseRole(value string) (Role, error) {
+	switch role := Role(value); role {
+	case RoleOwner, RoleAdmin, RoleViewer:
+		return role, nil
+	}
+	return "", ErrInvalidRole
+}
+
+// rank orders roles; unknown roles rank zero so that they are denied everything.
+func (r Role) rank() int {
+	switch r {
+	case RoleViewer:
+		return 1
+	case RoleAdmin:
+		return 2
+	case RoleOwner:
+		return 3
+	}
+	return 0
+}
+
+// Allows reports whether an account with role r may use something that requires minimum.
+func (r Role) Allows(minimum Role) bool {
+	return r.rank() > 0 && minimum.rank() > 0 && r.rank() >= minimum.rank()
+}
+
 type User struct {
 	Username  string
+	Role      Role
 	Disabled  bool
 	CreatedAt time.Time
 }
@@ -19,16 +62,26 @@ type User struct {
 type AuthenticatedUser struct {
 	Username    string
 	AuthVersion int64
+	Role        Role
 }
 
-func (s *Store) CreateUser(ctx context.Context, username, password string) error {
+// SessionUser is the per-request account state used to validate a session.
+type SessionUser struct {
+	AuthVersion int64
+	Role        Role
+}
+
+func (s *Store) CreateUser(ctx context.Context, username, password string, role Role) error {
+	if _, err := ParseRole(string(role)); err != nil {
+		return err
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
 	if _, err := s.db.Exec(ctx, `
-		insert into app_users (username,password_hash)
-		values ($1,$2)`, username, string(hash)); err != nil {
+		insert into app_users (username,password_hash,role)
+		values ($1,$2,$3)`, username, string(hash), string(role)); err != nil {
 		var postgresError *pgconn.PgError
 		if errors.As(err, &postgresError) && postgresError.Code == "23505" {
 			return fmt.Errorf("user %q already exists", username)
@@ -42,6 +95,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.db.Query(ctx, `
 		select
 			username,
+			role,
 			disabled_at is not null,
 			created_at
 		from app_users
@@ -53,7 +107,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	users := make([]User, 0)
 	for rows.Next() {
 		var user User
-		if err := rows.Scan(&user.Username, &user.Disabled, &user.CreatedAt); err != nil {
+		if err := rows.Scan(&user.Username, &user.Role, &user.Disabled, &user.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan user: %w", err)
 		}
 		users = append(users, user)
@@ -73,6 +127,26 @@ func (s *Store) DisableUser(ctx context.Context, username string) error {
 		where username=$1`, username)
 	if err != nil {
 		return fmt.Errorf("disable user: %w", err)
+	}
+	if result.RowsAffected() == 0 {
+		return fmt.Errorf("user %q does not exist", username)
+	}
+	return nil
+}
+
+// SetUserRole changes an account's role. Sessions load the role on every request, so the
+// change applies at once without signing the user out.
+func (s *Store) SetUserRole(ctx context.Context, username string, role Role) error {
+	if _, err := ParseRole(string(role)); err != nil {
+		return err
+	}
+	result, err := s.db.Exec(ctx, `
+		update app_users
+		set role=$2,
+			updated_at=now()
+		where username=$1`, username, string(role))
+	if err != nil {
+		return fmt.Errorf("set user role: %w", err)
 	}
 	if result.RowsAffected() == 0 {
 		return fmt.Errorf("user %q does not exist", username)
@@ -103,11 +177,12 @@ func (s *Store) ResetUserPassword(ctx context.Context, username, password string
 func (s *Store) AuthenticateUser(ctx context.Context, username, password string) (AuthenticatedUser, bool, error) {
 	var hash string
 	var authVersion int64
+	var role Role
 	err := s.db.QueryRow(ctx, `
-		select password_hash,auth_version
+		select password_hash,auth_version,role
 		from app_users
 		where username=$1
-			and disabled_at is null`, username).Scan(&hash, &authVersion)
+			and disabled_at is null`, username).Scan(&hash, &authVersion, &role)
 	if isNoRows(err) {
 		_ = bcrypt.CompareHashAndPassword([]byte("$2a$10$7EqJtq98hPqEX7fNZaFWoO5E5IarK7D3lRjsIcyVbYClLTH7YYTGu"), []byte(password))
 		return AuthenticatedUser{}, false, nil
@@ -118,21 +193,24 @@ func (s *Store) AuthenticateUser(ctx context.Context, username, password string)
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
 		return AuthenticatedUser{}, false, nil
 	}
-	return AuthenticatedUser{Username: username, AuthVersion: authVersion}, true, nil
+	return AuthenticatedUser{Username: username, AuthVersion: authVersion, Role: role}, true, nil
 }
 
-func (s *Store) UserAuthVersion(ctx context.Context, username string) (int64, bool, error) {
-	var version int64
+// SessionUserState loads the auth version and role of an enabled account. It runs on every
+// authenticated request, so disabling an account or changing its role takes effect at once.
+// The boolean is false when the account does not exist or is disabled.
+func (s *Store) SessionUserState(ctx context.Context, username string) (SessionUser, bool, error) {
+	var user SessionUser
 	err := s.db.QueryRow(ctx, `
-		select auth_version
+		select auth_version,role
 		from app_users
 		where username=$1
-			and disabled_at is null`, username).Scan(&version)
+			and disabled_at is null`, username).Scan(&user.AuthVersion, &user.Role)
 	if isNoRows(err) {
-		return 0, false, nil
+		return SessionUser{}, false, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("load user auth version: %w", err)
+		return SessionUser{}, false, fmt.Errorf("load session user: %w", err)
 	}
-	return version, true, nil
+	return user, true, nil
 }

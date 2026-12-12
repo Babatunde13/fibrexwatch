@@ -1,9 +1,11 @@
+import type { Role } from '../role'
 import { get, post, postJSON } from './client'
 
 export type AuthSession = {
   authenticated: boolean
   authenticationEnabled: boolean
   username?: string
+  role?: Role
 }
 
 export const getAuthSession = () => get<AuthSession>('/api/v1/auth/session')

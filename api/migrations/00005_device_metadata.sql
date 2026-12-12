@@ -1,2 +1,3 @@
+-- +goose Up
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS owner_name TEXT;
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS category TEXT;

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useState, type Dispatch, type SetStateAction } from 'react'
 import { Alert, Badge, Button, SegmentedControl, Switch } from '@mantine/core'
 import {
   IconAlertTriangle,
@@ -6,102 +6,81 @@ import {
   IconCalendarStats,
   IconCheck,
   IconDeviceMobile,
+  IconReportAnalytics,
   IconWifiOff,
 } from '@tabler/icons-react'
-import { getAlertState, saveNotificationPreferences, setAlertsRead } from '../api'
-import type {
-  CollectorEvent,
-  Device,
-  NotificationPreferences,
-  PlanUsage,
-  SystemStatus,
-} from '../types'
+import { markAllAlertsRead, saveNotificationPreferences, setAlertsRead } from '../api'
+import type { AlertReadState, NotificationPreferences, ServerAlert, SystemStatus } from '../types'
+import {
+  alertCategory,
+  alertKey,
+  isServerAlertRead,
+  withAlertsMarked,
+  type AlertCategory,
+} from '../utils/alerts'
 
-type AlertSeverity = 'info' | 'warning' | 'critical' | 'resolved'
-type AlertFilter = 'all' | 'unread' | AlertSeverity
+type AlertTone = ServerAlert['severity'] | 'resolved'
+type AlertFilter = 'all' | 'unread' | AlertTone
 
-type AlertItem = {
-  id: string
-  title: string
-  message: string
-  occurredAt: string
-  severity: AlertSeverity
-  source: 'Collector' | 'Data plan' | 'Devices'
-  icon: typeof IconBell
+const categoryIcons: Record<AlertCategory, typeof IconBell> = {
+  Collector: IconAlertTriangle,
+  Network: IconWifiOff,
+  'Data plan': IconCalendarStats,
+  Devices: IconDeviceMobile,
+  Reports: IconReportAnalytics,
 }
 
 export function AlertsPage({
-  events,
-  plan,
-  devices,
+  alerts,
+  hasMore,
+  readState,
+  onReadStateChange,
   status,
-  newDeviceCount,
   preferences,
   onPreferencesChange,
 }: {
-  events: CollectorEvent[]
-  plan: PlanUsage | null
-  devices: Device[]
+  alerts: ServerAlert[]
+  hasMore: boolean
+  readState: AlertReadState
+  onReadStateChange: Dispatch<SetStateAction<AlertReadState>>
   status: SystemStatus
-  newDeviceCount: number
   preferences: NotificationPreferences
   onPreferencesChange: (preferences: NotificationPreferences) => void
 }) {
   const [filter, setFilter] = useState<AlertFilter>('all')
-  const [readIds, setReadIds] = useState<Set<string>>(new Set())
   const [stateError, setStateError] = useState('')
   const [saving, setSaving] = useState(false)
-  const alerts = useMemo(
-    () => buildAlerts(events, plan, devices, status, newDeviceCount),
-    [devices, events, newDeviceCount, plan, status],
-  )
-  const unreadCount = alerts.filter((alert) => !readIds.has(alert.id)).length
+  const unreadCount = alerts.filter((alert) => !isServerAlertRead(alert, readState)).length
   const visibleAlerts = alerts.filter((alert) => {
     if (filter === 'all') return true
-    if (filter === 'unread') return !readIds.has(alert.id)
-    return alert.severity === filter
+    if (filter === 'unread') return !isServerAlertRead(alert, readState)
+    return alertTone(alert) === filter
   })
 
-  useEffect(() => {
-    let active = true
-    const timer = window.setTimeout(() => {
-      void getAlertState()
-        .then((state) => {
-          if (!active) return
-          setReadIds(new Set(state.readIds))
-          onPreferencesChange(state.preferences)
-          setStateError('')
-        })
-        .catch((error: unknown) => {
-          if (active) {
-            setStateError(error instanceof Error ? error.message : 'Could not load alert state')
-          }
-        })
-    }, 0)
-    return () => {
-      active = false
-      window.clearTimeout(timer)
-    }
-  }, [onPreferencesChange])
-
-  const updateReadIds = async (next: Set<string>, changed: string[], read: boolean) => {
-    const previous = readIds
-    setReadIds(next)
+  const toggleRead = async (alert: ServerAlert) => {
+    const key = alertKey(alert)
+    const read = !isServerAlertRead(alert, readState)
+    onReadStateChange((current) => withAlertsMarked(current, [key], read))
     setStateError('')
     try {
-      await setAlertsRead(changed, read)
+      await setAlertsRead([key], read)
     } catch (error) {
-      setReadIds(previous)
+      onReadStateChange((current) => withAlertsMarked(current, [key], !read))
       setStateError(error instanceof Error ? error.message : 'Could not save alert state')
     }
   }
 
-  const toggleRead = (id: string) => {
-    const next = new Set(readIds)
-    const read = !next.has(id)
-    if (read) next.add(id)
-    else next.delete(id)
-    void updateReadIds(next, [id], read)
+  const markAllRead = async () => {
+    const newest = alerts.reduce((latest, alert) =>
+      Date.parse(alert.firstSeenAt) > Date.parse(latest.firstSeenAt) ? alert : latest,
+    )
+    setStateError('')
+    try {
+      const { readUpTo } = await markAllAlertsRead(newest.firstSeenAt)
+      onReadStateChange((current) => ({ ...current, readUpTo, unreadIds: [] }))
+    } catch (error) {
+      setStateError(error instanceof Error ? error.message : 'Could not save alert state')
+    }
   }
 
   const updatePreference = async (
@@ -143,7 +122,9 @@ export function AlertsPage({
               ? `${unreadCount} unread alert${unreadCount === 1 ? '' : 's'}`
               : 'You’re all caught up'}
           </strong>
-          <span>Collector incidents and current network warnings appear here.</span>
+          <span>
+            The collector checks for incidents every minute, even when no dashboard is open.
+          </span>
         </div>
         <Button
           ml="auto"
@@ -151,10 +132,7 @@ export function AlertsPage({
           size="sm"
           disabled={!unreadCount}
           leftSection={<IconCheck size={16} />}
-          onClick={() => {
-            const ids = alerts.map((alert) => alert.id)
-            void updateReadIds(new Set([...readIds, ...ids]), ids, true)
-          }}
+          onClick={() => void markAllRead()}
         >
           Mark all read
         </Button>
@@ -167,6 +145,19 @@ export function AlertsPage({
           icon={<IconAlertTriangle size={18} />}
         >
           {stateError}
+        </Alert>
+      )}
+
+      {status.collectorState === 'worker-offline' && (
+        <Alert
+          color="red"
+          title="Collector is offline"
+          icon={<IconAlertTriangle size={18} />}
+        >
+          Nothing is being collected and no new alerts can be raised until the collector is running
+          again.
+          {status.worker &&
+            ` Last contact: ${new Date(status.worker.heartbeatAt).toLocaleString()}.`}
         </Alert>
       )}
 
@@ -223,8 +214,8 @@ export function AlertsPage({
         <div className="maintenance-alert-note">
           <IconCalendarStats size={18} />
           <span>
-            <strong>Maintenance mode is active.</strong> Live collector outage warnings are
-            suppressed; recorded events remain visible below.
+            <strong>Maintenance mode is active.</strong> Alerts raised now are recorded below but
+            not delivered.
           </span>
         </div>
       )}
@@ -232,14 +223,15 @@ export function AlertsPage({
       {visibleAlerts.length ? (
         <div className="alerts-list">
           {visibleAlerts.map((alert) => {
-            const AlertIcon = alert.icon
-            const isRead = readIds.has(alert.id)
+            const tone = alertTone(alert)
+            const AlertIcon = tone === 'resolved' ? IconCheck : categoryIcons[alertCategory(alert)]
+            const isRead = isServerAlertRead(alert, readState)
             return (
               <article
                 className={`alert-row ${isRead ? 'read' : 'unread'}`}
                 key={alert.id}
               >
-                <span className={`alert-row-icon ${alert.severity}`}>
+                <span className={`alert-row-icon ${alert.suppressed ? 'muted' : tone}`}>
                   <AlertIcon size={19} />
                 </span>
                 <div className="alert-row-content">
@@ -248,21 +240,31 @@ export function AlertsPage({
                     <Badge
                       size="xs"
                       variant="light"
-                      color={severityColor(alert.severity)}
+                      color={alert.suppressed ? 'gray' : severityColor(tone)}
                     >
-                      {alert.severity}
+                      {tone}
                     </Badge>
+                    {alert.suppressed && (
+                      <Badge
+                        size="xs"
+                        variant="outline"
+                        color="gray"
+                      >
+                        During maintenance
+                      </Badge>
+                    )}
                   </div>
                   <p>{alert.message}</p>
                   <small>
-                    {alert.source} · {new Date(alert.occurredAt).toLocaleString()}
+                    {alertCategory(alert)} · {new Date(alert.firstSeenAt).toLocaleString()}
+                    {alert.resolvedAt && ` · Closed ${new Date(alert.resolvedAt).toLocaleString()}`}
                   </small>
                 </div>
                 <Button
                   variant="subtle"
                   size="compact-sm"
                   color="gray"
-                  onClick={() => toggleRead(alert.id)}
+                  onClick={() => void toggleRead(alert)}
                 >
                   {isRead ? 'Mark unread' : 'Mark read'}
                 </Button>
@@ -277,118 +279,18 @@ export function AlertsPage({
           <span>Try another filter or return after more network activity is recorded.</span>
         </div>
       )}
+      {hasMore && (
+        <small>Showing {alerts.length} alerts. Open alerts are listed before older ones.</small>
+      )}
     </section>
   )
 }
 
-function buildAlerts(
-  events: CollectorEvent[],
-  plan: PlanUsage | null,
-  devices: Device[],
-  status: SystemStatus,
-  newDeviceCount: number,
-): AlertItem[] {
-  const alerts: AlertItem[] = events.map((event) => ({
-    id: `collector-${event.id}`,
-    title: eventLabel(event.eventType),
-    message: event.message || 'The collector recorded an operational event.',
-    occurredAt: event.occurredAt,
-    severity: eventSeverity(event.eventType),
-    source: 'Collector',
-    icon: event.eventType.includes('recover') ? IconCheck : IconWifiOff,
-  }))
-
-  if (status.collectorState !== 'running' && !status.maintenance) {
-    alerts.push({
-      id: `collector-current-${status.collectorState}`,
-      title: 'Collector needs attention',
-      message:
-        status.worker?.lastError ||
-        `Collector state is ${status.collectorState.replaceAll('-', ' ')}.`,
-      occurredAt: status.worker?.lastAttemptAt || new Date().toISOString(),
-      severity: 'critical',
-      source: 'Collector',
-      icon: IconAlertTriangle,
-    })
-  }
-
-  if (plan?.configured) {
-    const reachedThreshold = [...plan.alertThresholds]
-      .sort((first, second) => second - first)
-      .find((threshold) => plan.usedPercentage >= threshold)
-    if (reachedThreshold !== undefined) {
-      alerts.push({
-        id: `plan-threshold-${plan.cycleStart}-${reachedThreshold}`,
-        title: `${reachedThreshold}% data-plan threshold reached`,
-        message: `You have used ${plan.usedPercentage.toFixed(1)}% of this billing cycle’s allowance.`,
-        occurredAt: new Date().toISOString(),
-        severity: reachedThreshold >= 90 ? 'critical' : 'warning',
-        source: 'Data plan',
-        icon: IconCalendarStats,
-      })
-    }
-    if (plan.projectedBytes > plan.allowanceBytes) {
-      alerts.push({
-        id: `plan-projection-${plan.cycleStart}`,
-        title: 'Allowance projected to run out early',
-        message: plan.projectedExhaustionDate
-          ? `At the current rate, the allowance may finish around ${plan.projectedExhaustionDate}.`
-          : 'Current usage is projected to exceed the configured allowance.',
-        occurredAt: new Date().toISOString(),
-        severity: 'warning',
-        source: 'Data plan',
-        icon: IconAlertTriangle,
-      })
-    }
-  }
-
-  if (newDeviceCount) {
-    const newest = devices
-      .filter((device) => !device.archivedAt)
-      .sort((first, second) => Date.parse(second.firstSeenAt) - Date.parse(first.firstSeenAt))[0]
-    alerts.push({
-      id: `devices-new-${newest?.firstSeenAt ?? newDeviceCount}`,
-      title: `${newDeviceCount} new device${newDeviceCount === 1 ? '' : 's'} detected`,
-      message: newest
-        ? `${newest.displayName || newest.hostname || newest.macAddress} is among the newest devices on the network.`
-        : 'Review recently discovered devices and identify anything unfamiliar.',
-      occurredAt: newest?.firstSeenAt || new Date().toISOString(),
-      severity: 'info',
-      source: 'Devices',
-      icon: IconDeviceMobile,
-    })
-  }
-
-  return alerts.sort(
-    (first, second) => Date.parse(second.occurredAt) - Date.parse(first.occurredAt),
-  )
+function alertTone(alert: ServerAlert): AlertTone {
+  return alert.resolvedAt ? 'resolved' : alert.severity
 }
 
-function eventLabel(eventType: string) {
-  return eventType.replaceAll('_', ' ').replace(/^./, (character) => character.toUpperCase())
-}
-
-function eventSeverity(eventType: string): AlertSeverity {
-  if (eventType.includes('recover')) return 'resolved'
-  if (
-    eventType.includes('fail') ||
-    eventType.includes('error') ||
-    eventType.includes('unreachable')
-  )
-    return 'critical'
-  if (
-    eventType.includes('interrupt') ||
-    eventType.includes('gap') ||
-    eventType.includes('reset') ||
-    eventType.includes('latency') ||
-    eventType.includes('packet_loss')
-  ) {
-    return 'warning'
-  }
-  return 'info'
-}
-
-function severityColor(severity: AlertSeverity) {
+function severityColor(severity: AlertTone) {
   if (severity === 'critical') return 'red'
   if (severity === 'warning') return 'orange'
   if (severity === 'resolved') return 'teal'

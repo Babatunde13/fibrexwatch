@@ -13,7 +13,7 @@ Thanks for helping improve FibreXWatch. Contributions can include bug fixes, rou
 
 Requirements:
 
-- Go 1.26.11 or later
+- Go 1.26.12 or later
 - Node.js 22 or later
 - Docker with Docker Compose v2
 - pre-commit (recommended)
@@ -38,7 +38,7 @@ Install frontend dependencies and create a login account:
 cd web
 npm install
 cd ..
-make create-user
+make create-user ROLE=owner
 ```
 
 Run the API, worker, and frontend in separate terminals:
@@ -53,7 +53,7 @@ Alternatively, build and start the complete production-style stack:
 
 ```sh
 docker compose up -d --build
-docker compose run --rm --entrypoint /app/fibrex-users api create
+docker compose run --rm --entrypoint /app/fibrex-users api create --role owner
 ```
 
 See [the operations runbook](docs/RUNBOOK.md) and the command documentation under `api/cmd/` for more detail.
@@ -75,9 +75,9 @@ Keep changes focused and preserve the separation of responsibilities:
 - `api/cmd/worker` is the only process that collects router data.
 - `api/internal/router` contains router-specific behavior behind the adapter interface.
 - `api/internal/store` owns PostgreSQL queries and models.
-- `web/src/api`, `web/src/components`, and `web/src/utils` separate frontend transport, UI, and reusable logic.
+- `web/src/api`, `web/src/hooks`, `web/src/pages`, `web/src/components`, and `web/src/utils` separate frontend transport, data loading and polling, pages, UI, and reusable logic. `web/src/App.tsx` only handles layout and picks the page.
 
-Add a numbered, idempotent SQL migration under `api/migrations/` for every schema change. Never edit a migration that may already have been applied by another installation.
+Add a numbered goose SQL migration under `api/migrations/` for every schema change, starting with `-- +goose Up` (see `api/cmd/migrate/README.md`). Goose runs each file once, but keep migrations idempotent where practical. Never edit a migration that may already have been applied by another installation.
 
 Router integrations should use bounded response reads, request timeouts, sanitized logs, and fixture-based tests. Avoid adding undocumented write operations to a router adapter without explaining their effect and recovery behavior.
 
@@ -91,6 +91,8 @@ make test
 make build
 docker compose config --quiet
 ```
+
+`make test` runs the Go tests, the frontend lint and the frontend tests. Frontend tests use Vitest and React Testing Library, sit next to the code they cover (`*.test.ts` or `*.test.tsx`), and mock only `fetch` (see `web/src/test`). Type-check the frontend with `cd web && npm run typecheck`; `make build` also does this.
 
 Changes to Dockerfiles or nginx should also be verified with:
 

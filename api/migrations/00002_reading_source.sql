@@ -1,3 +1,4 @@
+-- +goose Up
 ALTER TABLE router_readings ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'legacy';
 ALTER TABLE usage_intervals ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'legacy';
 

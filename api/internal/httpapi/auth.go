@@ -9,8 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
+	"math"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -21,26 +22,38 @@ import (
 const (
 	sessionCookieName = "fibrexwatch_session"
 	csrfCookieName    = "fibrexwatch_csrf"
-	loginLimit        = 5
-	loginWindow       = 15 * time.Minute
 )
 
 type authContextKey struct{}
+
+type roleContextKey struct{}
 
 type authenticator struct {
 	store  *store.Store
 	redis  *redis.Client
 	ttl    time.Duration
 	secure bool
+	// trustedProxies may supply X-Forwarded-For; see clientAddress.
+	trustedProxies []netip.Prefix
 }
 
+// authSession is the Redis session payload. It deliberately does not hold the role:
+// sessionUser loads the role from PostgreSQL on every request (in the same query that already
+// checks auth_version), so promoting or demoting an account takes effect immediately instead of
+// when its session expires.
 type authSession struct {
 	Username    string `json:"username"`
 	AuthVersion int64  `json:"authVersion"`
 }
 
-func newAuthenticator(repository *store.Store, redisClient *redis.Client, ttl time.Duration, secure bool) *authenticator {
-	return &authenticator{store: repository, redis: redisClient, ttl: ttl, secure: secure}
+// sessionIdentity is the authenticated account behind a request.
+type sessionIdentity struct {
+	Username string
+	Role     store.Role
+}
+
+func newAuthenticator(repository *store.Store, redisClient *redis.Client, ttl time.Duration, secure bool, trustedProxies []netip.Prefix) *authenticator {
+	return &authenticator{store: repository, redis: redisClient, ttl: ttl, secure: secure, trustedProxies: trustedProxies}
 }
 
 func (a *authenticator) login(w http.ResponseWriter, r *http.Request) {
@@ -55,31 +68,32 @@ func (a *authenticator) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	credentials.Username = strings.TrimSpace(credentials.Username)
-	address := clientAddress(r)
-	limited, err := a.loginLimited(r.Context(), credentials.Username, address)
+	attempt := newLoginAttempt(credentials.Username, clientAddress(r, a.trustedProxies))
+	wait, err := a.reserveLogin(r.Context(), attempt)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication service unavailable"})
 		return
 	}
-	if limited {
-		w.Header().Set("Retry-After", fmt.Sprint(int(loginWindow.Seconds())))
+	if wait > 0 {
+		// The response does not say which limit was hit.
+		w.Header().Set("Retry-After", fmt.Sprint(int(math.Ceil(wait.Seconds()))))
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many login attempts; try again later"})
 		return
 	}
 	user, valid, err := a.store.AuthenticateUser(r.Context(), credentials.Username, credentials.Password)
 	if err != nil {
+		// No password was checked, so a database outage must not use up the user's attempts. If
+		// this fails too, the attempt stays counted until the window ends, which is the safe side.
+		_ = a.releaseLogin(r.Context(), attempt)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "authenticate user"})
 		return
 	}
 	if !valid {
-		if err := a.recordLoginFailure(r.Context(), credentials.Username, address); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication service unavailable"})
-			return
-		}
+		// The attempt was already counted by reserveLogin.
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
 		return
 	}
-	if err := a.clearLoginFailures(r.Context(), credentials.Username, address); err != nil {
+	if err := a.completeLogin(r.Context(), attempt); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication service unavailable"})
 		return
 	}
@@ -101,7 +115,7 @@ func (a *authenticator) login(w http.ResponseWriter, r *http.Request) {
 	expires := time.Now().Add(a.ttl)
 	http.SetCookie(w, a.cookie(sessionCookieName, token, true, expires, int(a.ttl.Seconds())))
 	http.SetCookie(w, a.cookie(csrfCookieName, csrfToken, false, expires, int(a.ttl.Seconds())))
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "authenticationEnabled": true, "username": user.Username})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "authenticationEnabled": true, "username": user.Username, "role": user.Role})
 }
 
 func (a *authenticator) logout(w http.ResponseWriter, r *http.Request) {
@@ -122,17 +136,21 @@ func (a *authenticator) cookie(name, value string, httpOnly bool, expires time.T
 }
 
 func (a *authenticator) session(w http.ResponseWriter, r *http.Request) {
-	username, authenticated, err := a.sessionUser(r.Context(), r)
+	identity, authenticated, err := a.sessionUser(r.Context(), r)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication service unavailable"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": authenticated, "authenticationEnabled": true, "username": username})
+	response := map[string]any{"authenticated": authenticated, "authenticationEnabled": true, "username": identity.Username}
+	if authenticated {
+		response["role"] = identity.Role
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (a *authenticator) require(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		username, authenticated, err := a.sessionUser(r.Context(), r)
+		identity, authenticated, err := a.sessionUser(r.Context(), r)
 		if err != nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication service unavailable"})
 			return
@@ -145,8 +163,30 @@ func (a *authenticator) require(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid CSRF token"})
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authContextKey{}, username)))
+		ctx := context.WithValue(r.Context(), authContextKey{}, identity.Username)
+		ctx = context.WithValue(ctx, roleContextKey{}, identity.Role)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// requireRole wraps a protected handler so that only accounts with at least the given role
+// reach it. SECURITY: this is the authorization boundary for every /api/v1 route; it fails
+// closed, so a request without a known role in its context is rejected.
+func requireRole(minimum store.Role, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !authenticatedRole(r).Allows(minimum) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": fmt.Sprintf("this action requires the %s role or higher", minimum),
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func authenticatedRole(r *http.Request) store.Role {
+	role, _ := r.Context().Value(roleContextKey{}).(store.Role)
+	return role
 }
 
 func authenticatedUsername(r *http.Request) string {
@@ -154,58 +194,32 @@ func authenticatedUsername(r *http.Request) string {
 	return username
 }
 
-func (a *authenticator) sessionUser(ctx context.Context, r *http.Request) (string, bool, error) {
+func (a *authenticator) sessionUser(ctx context.Context, r *http.Request) (sessionIdentity, bool, error) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
-		return "", false, nil
+		return sessionIdentity{}, false, nil
 	}
 	payload, err := a.redis.Get(ctx, sessionKey(cookie.Value)).Bytes()
 	if errors.Is(err, redis.Nil) {
-		return "", false, nil
+		return sessionIdentity{}, false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return sessionIdentity{}, false, err
 	}
 	var session authSession
 	if err := json.Unmarshal(payload, &session); err != nil {
 		_ = a.redis.Del(ctx, sessionKey(cookie.Value)).Err()
-		return "", false, nil
+		return sessionIdentity{}, false, nil
 	}
-	version, enabled, err := a.store.UserAuthVersion(ctx, session.Username)
+	user, enabled, err := a.store.SessionUserState(ctx, session.Username)
 	if err != nil {
-		return "", false, err
+		return sessionIdentity{}, false, err
 	}
-	if !enabled || version != session.AuthVersion {
+	if !enabled || user.AuthVersion != session.AuthVersion {
 		_ = a.redis.Del(ctx, sessionKey(cookie.Value)).Err()
-		return "", false, nil
+		return sessionIdentity{}, false, nil
 	}
-	return session.Username, true, nil
-}
-
-func (a *authenticator) loginLimited(ctx context.Context, username, address string) (bool, error) {
-	count, err := a.redis.Get(ctx, loginAttemptKey(username, address)).Int()
-	if errors.Is(err, redis.Nil) {
-		return false, nil
-	}
-	return count >= loginLimit, err
-}
-
-func (a *authenticator) recordLoginFailure(ctx context.Context, username, address string) error {
-	key := loginAttemptKey(username, address)
-	pipe := a.redis.TxPipeline()
-	pipe.Incr(ctx, key)
-	pipe.Expire(ctx, key, loginWindow)
-	_, err := pipe.Exec(ctx)
-	return err
-}
-
-func (a *authenticator) clearLoginFailures(ctx context.Context, username, address string) error {
-	return a.redis.Del(ctx, loginAttemptKey(username, address)).Err()
-}
-
-func loginAttemptKey(username, address string) string {
-	digest := sha256.Sum256([]byte(strings.ToLower(username) + "\x00" + address))
-	return "fibrexwatch:login:" + hex.EncodeToString(digest[:])
+	return sessionIdentity{Username: session.Username, Role: user.Role}, true, nil
 }
 
 func sessionKey(token string) string {
@@ -219,19 +233,6 @@ func randomToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(value), nil
-}
-
-func clientAddress(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		if forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]); forwarded != "" {
-			return forwarded
-		}
-	}
-	return host
 }
 
 func isUnsafeMethod(method string) bool {

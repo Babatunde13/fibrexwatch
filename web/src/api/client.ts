@@ -11,20 +11,28 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   const response = await fetch(`${apiBase}${path}`, { ...init, headers, credentials: 'include' })
   if (response.status === 401) window.dispatchEvent(new Event('fibrexwatch-auth-required'))
+  if (response.status === 429) {
+    // Retry-After is not readable cross-origin unless exposed, so fall back to the JSON body.
+    let seconds = Number(response.headers.get('Retry-After'))
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      const body = (await response.json().catch(() => null)) as {
+        retryAfterSeconds?: number
+      } | null
+      seconds = Number(body?.retryAfterSeconds)
+    }
+    throw new Error(`Too many requests. Please try again in ${formatWait(seconds)}.`)
+  }
   if (!response.ok) throw new Error(`API request failed (${response.status})`)
   return response.json() as Promise<T>
 }
 
-export const get = <T>(path: string) => request<T>(path)
-
-export async function downloadFile(path: string) {
-  const response = await fetch(`${apiBase}${path}`, { credentials: 'include' })
-  if (response.status === 401) window.dispatchEvent(new Event('fibrexwatch-auth-required'))
-  if (!response.ok) throw new Error(`Download failed (${response.status})`)
-  const disposition = response.headers.get('Content-Disposition') ?? ''
-  const filename = disposition.match(/filename="([^"]+)"/)?.[1] ?? 'download.json'
-  return { blob: await response.blob(), filename }
+function formatWait(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return 'a moment'
+  if (seconds >= 120) return `${Math.ceil(seconds / 60)} minutes`
+  return `${seconds} second${seconds === 1 ? '' : 's'}`
 }
+
+export const get = <T>(path: string) => request<T>(path)
 
 export const post = <T>(path: string) => request<T>(path, { method: 'POST' })
 

@@ -3,15 +3,20 @@ import { Center, Loader, Stack, Text } from '@mantine/core'
 import { getAuthSession, login, logout } from './api'
 import { App } from './App'
 import { LoginPage } from './components/LoginPage'
+import { RoleContext, type Role } from './role'
 
 type AuthState = 'loading' | 'authenticated' | 'anonymous'
 
 export function AppShell() {
   const [state, setState] = useState<AuthState>('loading')
+  const [role, setRole] = useState<Role>('viewer')
 
   useEffect(() => {
     void getAuthSession()
-      .then((session) => setState(session.authenticated ? 'authenticated' : 'anonymous'))
+      .then((session) => {
+        setRole(session.role ?? 'viewer')
+        setState(session.authenticated ? 'authenticated' : 'anonymous')
+      })
       .catch(() => setState('anonymous'))
     const requireLogin = () => setState('anonymous')
     window.addEventListener('fibrexwatch-auth-required', requireLogin)
@@ -39,18 +44,21 @@ export function AppShell() {
     return (
       <LoginPage
         onLogin={async (username, password) => {
-          await login(username, password)
+          const session = await login(username, password)
+          setRole(session.role ?? 'viewer')
           setState('authenticated')
         }}
       />
     )
   }
   return (
-    <App
-      onLogout={async () => {
-        await logout()
-        setState('anonymous')
-      }}
-    />
+    <RoleContext.Provider value={role}>
+      <App
+        onLogout={async () => {
+          await logout()
+          setState('anonymous')
+        }}
+      />
+    </RoleContext.Provider>
   )
 }

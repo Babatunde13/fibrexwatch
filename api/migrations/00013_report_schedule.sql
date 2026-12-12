@@ -1,3 +1,4 @@
+-- +goose Up
 CREATE TABLE IF NOT EXISTS report_schedule_settings (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     frequency TEXT NOT NULL DEFAULT 'off' CHECK (frequency IN ('off', 'weekly', 'monthly')),

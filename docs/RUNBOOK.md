@@ -50,8 +50,8 @@ docker compose ps
 The stack contains:
 
 - `postgres`: persistent application data.
-- `redis`: expiring sessions and login-attempt counters.
-- `migrate`: applies every idempotent SQL migration and exits successfully.
+- `redis`: expiring sessions and login-attempt counters, kept across restarts in an append-only file.
+- `migrate`: applies pending goose migrations, records them in `goose_db_version`, and exits successfully. A database created before goose is baselined on its first run (logged as `BASELINE`); see `api/cmd/migrate/README.md`.
 - `api`: authenticated Go API available only inside the Compose network.
 - `worker`: router ingestion process protected by a PostgreSQL singleton lock.
 - `web`: compiled React application served by nginx, including the `/api` proxy.
@@ -61,10 +61,10 @@ Open `http://localhost:5173`. A login account must be created before the dashboa
 ## 4. Create the first account
 
 ```sh
-docker compose run --rm --entrypoint /app/fibrex-users api create
+docker compose run --rm --entrypoint /app/fibrex-users api create --role owner
 ```
 
-The command prompts for the username and securely prompts twice for the password. Additional account operations are documented in `api/cmd/users/README.md`.
+The command prompts for the username and securely prompts twice for the password. The first account must be an `owner`; accounts created without `--role` are read-only viewers. Additional account operations are documented in `api/cmd/users/README.md`.
 
 ## 5. Verify collection
 
@@ -100,6 +100,8 @@ ngrok http 5173
 
 Do not tunnel ports 5433 or 6379, the router interface, or a separately published API port.
 
+Through this tunnel, nginx sees the Docker gateway address for every visitor, so all visitors share the login limits: five failed logins by anyone block that username for everyone for up to 15 minutes. To count visitors separately, uncomment the `set_real_ip_from`, `real_ip_header`, and `real_ip_recursive` lines in `web/nginx.conf`, then run `docker compose up -d --build web`. Use the gateway address from `docker compose logs web` (the first field of each request) if it is not `172.31.255.1`. Do this only while the web port stays bound to `127.0.0.1`.
+
 ## 7. Routine operations
 
 Inspect service state and recent logs:
@@ -121,7 +123,15 @@ Stop the stack without deleting stored data:
 docker compose down
 ```
 
-PostgreSQL data remains in the named volume. Do not add `--volumes` unless permanent deletion is intended.
+PostgreSQL data and Redis sessions remain in named volumes. Do not add `--volumes` unless permanent deletion is intended.
+
+Restarting or recreating Redis does not sign anyone out or reset the login limits. Sessions still expire `AUTH_SESSION_TTL` after login, including while Redis is stopped. To sign everyone out on purpose, delete the sessions:
+
+```sh
+docker compose exec redis sh -c "redis-cli --scan --pattern 'fibrexwatch:session:*' | xargs -r redis-cli del"
+```
+
+This leaves the login limits in place. To sign out one account, reset its password or disable it.
 
 ## 8. Upgrade
 
@@ -134,7 +144,11 @@ docker compose up -d --build
 docker compose ps
 ```
 
-The migration container runs before the API and worker start. Review logs if it exits unsuccessfully.
+The migration container runs before the API and worker start and applies only migrations that are not yet recorded in `goose_db_version`. Review `docker compose logs migrate` if it exits unsuccessfully.
+
+An upgrade from a version without the `fibrex_redis` volume signs everyone out once.
+
+If startup fails with `networks have overlapping IPv4` or `Pool overlaps`, another Docker network uses `172.31.255.0/28`. The containers that were already running are left alone. Set `PROXY_SUBNET_PREFIX` in `.env` to three free octets, for example `172.30.255`, and run `docker compose up -d` again.
 
 ## 9. Backup and restore
 
@@ -159,7 +173,14 @@ make restore BACKUP=backups/fibrex-YYYYMMDD-HHMMSS.sql
 docker compose up -d
 ```
 
-Redis is intentionally non-persistent. A Redis restart logs users out but does not affect usage data.
+`make restore` loads the dump in one transaction, then runs `migrate` to apply newer migrations.
+A dump taken before goose (no `goose_db_version` in the file) also gets `00001`–`00017` replayed
+first; see `api/cmd/migrate/README.md`. A dump from an older schema cannot be loaded over a newer
+database (newer tables reference the dumped ones), so the restore rolls back; restore it into an
+empty database instead: `docker compose down -v` (deletes the PostgreSQL and Redis volumes, so it also signs everyone out), then
+`docker compose up -d postgres` alone, not `make db-up`, which would migrate it first.
+
+Redis is not part of the backup. Its `fibrex_redis` volume holds live session data (usernames and hashes of session tokens), so do not share, copy or commit it. Losing it only signs everyone out and clears the login limits. After restoring an older PostgreSQL backup, sign everyone out (section 7): the restore also brings back older account versions, which could make a revoked session valid again until it expires.
 
 ## 10. Troubleshooting
 
@@ -169,7 +190,23 @@ Check `docker compose logs api`. The API fails closed when PostgreSQL or Redis i
 
 ### Login always fails
 
-Run the user list command and create or reset an account if needed. Five failed attempts for the same username/client combination cause a 15-minute lockout stored in Redis.
+If the message is "invalid username or password", run the user list command and create or reset an account if needed.
+
+If the message is "too many login attempts" (HTTP 429), one of three limits was reached. Each counts failed logins in a 15-minute window that starts with the first failure, and the `Retry-After` response header gives the remaining seconds:
+
+- 5 for one username from one client address.
+- 30 from one client address across all usernames.
+- 100 for one username across all addresses. Reaching this one suggests guessing from many addresses; check the web access log.
+
+An IPv6 client is counted by its /64 network. Resetting the password does not clear the counters. To clear all of them without signing anyone out:
+
+```sh
+docker compose exec redis sh -c "redis-cli --scan --pattern 'fibrexwatch:login:*' | xargs -r redis-cli del"
+```
+
+If one person's mistakes block other people, the API cannot tell clients apart. See the ngrok note in section 6, and for a native API behind your own proxy set `TRUSTED_PROXIES`.
+
+If the message is "authentication service unavailable" (HTTP 503), Redis is unreachable or refusing writes, for example because the Docker disk is full. Logins are refused until it recovers. Check `docker compose logs redis`.
 
 ### Worker cannot reach the router
 

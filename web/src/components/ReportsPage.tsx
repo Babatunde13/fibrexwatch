@@ -22,7 +22,7 @@ import {
   IconPrinter,
 } from '@tabler/icons-react'
 import {
-  downloadBackup,
+  backupExportURL,
   generatedReportURL,
   getGeneratedReports,
   getReportSchedule,
@@ -31,12 +31,14 @@ import {
   usageCSVURL,
   usageJSONURL,
 } from '../api'
+import { useRole } from '../role'
 import type { GeneratedReport, ReportSchedule, UsageSeries } from '../types'
 import { dateValue } from '../utils/dates'
 import { formatBytes } from '../utils/format'
 
 type ReportPeriod = 'week' | 'month' | 'previous-month' | 'custom'
-type BackupRecord = { downloadedAt: string; filename: string; size: number }
+// filename and size exist only in records from the earlier blob-based download.
+type BackupRecord = { downloadedAt: string; filename?: string; size?: number }
 type BackupReminderDays = 0 | 7 | 30 | 90
 
 const backupRecordKey = 'fibrexwatch:last-backup'
@@ -61,6 +63,7 @@ function storedBackupReminder(): BackupReminderDays {
 }
 
 export function ReportsPage() {
+  const { canAdmin, isOwner } = useRole()
   const [period, setPeriod] = useState<ReportPeriod>('week')
   const [series, setSeries] = useState<UsageSeries | null>(null)
   const [loading, setLoading] = useState(true)
@@ -77,8 +80,6 @@ export function ReportsPage() {
   const [archives, setArchives] = useState<GeneratedReport[]>([])
   const [archivesLoading, setArchivesLoading] = useState(true)
   const [archivesError, setArchivesError] = useState('')
-  const [backupDownloading, setBackupDownloading] = useState(false)
-  const [backupError, setBackupError] = useState('')
   const [lastBackup, setLastBackup] = useState<BackupRecord | null>(storedBackupRecord)
   const [backupReminderDays, setBackupReminderDays] =
     useState<BackupReminderDays>(storedBackupReminder)
@@ -175,30 +176,23 @@ export function ReportsPage() {
     }
   }
 
-  const exportBackup = async () => {
-    setBackupDownloading(true)
-    setBackupError('')
+  const exportBackup = () => {
+    // Let the browser stream the attachment straight to disk. Reading it with
+    // fetch().blob() would hold the whole export (hundreds of MB) in memory.
+    // The session cookie is sent with the navigation, as for the report links.
+    const link = document.createElement('a')
+    link.href = backupExportURL
+    link.download = ''
+    link.click()
+    // Records when the download started; the browser reports its completion.
+    const record: BackupRecord = { downloadedAt: new Date().toISOString() }
     try {
-      const { blob, filename } = await downloadBackup()
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = filename
-      link.click()
-      window.setTimeout(() => URL.revokeObjectURL(url), 0)
-      const record = { downloadedAt: new Date().toISOString(), filename, size: blob.size }
-      try {
-        window.localStorage.setItem(backupRecordKey, JSON.stringify(record))
-      } catch {
-        // The download still succeeded when browser storage is unavailable.
-      }
-      setLastBackup(record)
-      setBackupCheckTime(Date.now())
-    } catch (reason) {
-      setBackupError(reason instanceof Error ? reason.message : 'Could not download backup')
-    } finally {
-      setBackupDownloading(false)
+      window.localStorage.setItem(backupRecordKey, JSON.stringify(record))
+    } catch {
+      // The download still proceeds when browser storage is unavailable.
     }
+    setLastBackup(record)
+    setBackupCheckTime(Date.now())
   }
 
   const updateBackupReminder = (value: string | null) => {
@@ -509,6 +503,7 @@ export function ReportsPage() {
               type="submit"
               color="dark"
               loading={scheduleSaving}
+              disabled={!canAdmin}
             >
               Save schedule
             </Button>
@@ -626,10 +621,12 @@ export function ReportsPage() {
           </span>
           <div>
             <p className="panel-label">Data portability</p>
-            <h2>Local JSON backup</h2>
+            <h2>Local JSON export</h2>
             <p>
               Download readings, normalized usage, devices, events, settings, and archived reports.
-              Router credentials, users, sessions, and pending control requests are excluded.
+              Router credentials, users, sessions, and pending control requests are excluded. This
+              is a data export and cannot be imported; use <code>make backup</code> and{' '}
+              <code>make restore</code> for a restorable database backup.
             </p>
           </div>
         </div>
@@ -648,8 +645,9 @@ export function ReportsPage() {
             ]}
           />
           <Button
-            onClick={() => void exportBackup()}
-            loading={backupDownloading}
+            onClick={exportBackup}
+            disabled={!isOwner}
+            title={isOwner ? undefined : 'Requires the owner role'}
             color="dark"
             leftSection={<IconDatabaseExport size={17} />}
           >
@@ -660,16 +658,14 @@ export function ReportsPage() {
           className="backup-status"
           aria-live="polite"
         >
-          {backupError && <span className="backup-error">{backupError}</span>}
-          {!backupError && lastBackup && (
+          {lastBackup && (
             <span>
-              Last exported {new Date(lastBackup.downloadedAt).toLocaleString()} ·{' '}
-              {formatBytes(lastBackup.size)} · {lastBackup.filename}
+              Last exported {new Date(lastBackup.downloadedAt).toLocaleString()}
+              {lastBackup.size ? ` · ${formatBytes(lastBackup.size)}` : ''}
+              {lastBackup.filename ? ` · ${lastBackup.filename}` : ''}
             </span>
           )}
-          {!backupError && !lastBackup && (
-            <span>No backup has been downloaded from this browser yet.</span>
-          )}
+          {!lastBackup && <span>No backup has been downloaded from this browser yet.</span>}
         </div>
         {backupOverdue && (
           <Alert

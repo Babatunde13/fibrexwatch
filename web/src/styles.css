@@ -222,6 +222,7 @@ h2 { margin: 0; font-size: 1.35rem; letter-spacing: -.03em; }
 .alert-row-icon.warning { background: #fff1d8; color: #a86b00; }
 .alert-row-icon.critical { background: #fde8e6; color: #b52d22; }
 .alert-row-icon.resolved { background: #e2f7ed; color: #138653; }
+.alert-row-icon.muted { background: #eceef1; color: #777b83; }
 .alert-row-content > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .alert-row-content p { margin: 7px 0; color: #686c74; font-size: .82rem; line-height: 1.45; }
 .alert-row-content small { color: #8a8e95; font-size: .72rem; }

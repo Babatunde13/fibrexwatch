@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/local/mtn-fibrex/api/internal/config"
+	"github.com/local/mtn-fibrex/api/internal/store"
 )
 
 func TestBackupRequiresAuthentication(t *testing.T) {
@@ -34,8 +37,7 @@ func TestBackupRequiresAuthentication(t *testing.T) {
 func TestBackupDocumentMetadata(t *testing.T) {
 	location := time.FixedZone("Africa/Lagos", 60*60)
 	now := time.Date(2026, time.November, 12, 9, 8, 7, 0, location)
-	tables := map[string]json.RawMessage{"devices": json.RawMessage(`[]`)}
-	document := newBackupDocument(now, "huawei-web", tables)
+	document := newBackupHeader(now, "huawei-web")
 
 	if document.SchemaVersion != 1 || document.Source != "huawei-web" {
 		t.Fatalf("unexpected backup metadata: %+v", document)
@@ -137,5 +139,79 @@ func TestAuthenticatedUsernameFromContext(t *testing.T) {
 	request = request.WithContext(context.WithValue(request.Context(), authContextKey{}, "admin"))
 	if username := authenticatedUsername(request); username != "admin" {
 		t.Fatalf("username = %q, want admin", username)
+	}
+}
+
+func TestCollectNowResponse(t *testing.T) {
+	tests := []struct {
+		name       string
+		queued     store.QueuedCollection
+		err        error
+		wantCode   int
+		wantStatus string
+		wantRetry  string
+	}{
+		{"new request", store.QueuedCollection{ID: 7}, nil, http.StatusAccepted, "queued", ""},
+		{
+			"existing pending request",
+			store.QueuedCollection{ID: 7, Deduplicated: true},
+			nil,
+			http.StatusOK,
+			"already-queued",
+			"",
+		},
+		{
+			"cooldown",
+			store.QueuedCollection{},
+			fmt.Errorf("wrapped: %w", &store.CollectionCooldownError{RetryAfter: 1500 * time.Millisecond}),
+			http.StatusTooManyRequests,
+			"",
+			"2",
+		},
+		{
+			"store failure",
+			store.QueuedCollection{},
+			errors.New("database unavailable"),
+			http.StatusInternalServerError,
+			"",
+			"",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			writeCollectNowResponse(response, test.queued, test.err)
+			if response.Code != test.wantCode {
+				t.Fatalf("status = %d, want %d", response.Code, test.wantCode)
+			}
+			if got := response.Header().Get("Retry-After"); got != test.wantRetry {
+				t.Fatalf("Retry-After = %q, want %q", got, test.wantRetry)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			if test.wantStatus != "" && body["status"] != test.wantStatus {
+				t.Fatalf("body status = %v, want %q", body["status"], test.wantStatus)
+			}
+			if test.wantStatus != "" && body["requestId"] != float64(test.queued.ID) {
+				t.Fatalf("requestId = %v, want %d", body["requestId"], test.queued.ID)
+			}
+		})
+	}
+}
+
+func TestRetryAfterSeconds(t *testing.T) {
+	cases := map[time.Duration]int{
+		0:                       1,
+		200 * time.Millisecond:  1,
+		time.Second:             1,
+		1001 * time.Millisecond: 2,
+		30 * time.Second:        30,
+	}
+	for wait, want := range cases {
+		if got := retryAfterSeconds(wait); got != want {
+			t.Fatalf("retryAfterSeconds(%s) = %d, want %d", wait, got, want)
+		}
 	}
 }

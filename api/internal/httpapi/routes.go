@@ -13,49 +13,23 @@ import (
 )
 
 type api struct {
-	logger *slog.Logger
-	store  *store.Store
-	cfg    config.Config
+	logger  *slog.Logger
+	store   *store.Store
+	cfg     config.Config
+	sources *store.SourceResolver
 }
 
 func New(logger *slog.Logger, repository *store.Store, redisClient *redis.Client, cfg config.Config) http.Handler {
-	a := &api{logger: logger, store: repository, cfg: cfg}
+	a := &api{
+		logger: logger, store: repository, cfg: cfg,
+		sources: store.NewSourceResolver(repository, cfg.RouterAdapter, store.DefaultSourceCacheTTL),
+	}
 	protected := http.NewServeMux()
-	protected.HandleFunc("GET /api/v1/status", a.status)
-	protected.HandleFunc("GET /api/v1/router", a.routerCapabilities)
-	protected.HandleFunc("GET /api/v1/router/scan", a.latestRouterScan)
-	protected.HandleFunc("POST /api/v1/router/scan", a.queueRouterScan)
-	protected.HandleFunc("POST /api/v1/collector/run", a.collectNow)
-	protected.HandleFunc("GET /api/v1/collector/events", a.collectorEvents)
-	protected.HandleFunc("GET /api/v1/network-quality", a.networkQuality)
-	protected.HandleFunc("GET /api/v1/settings/maintenance", a.listMaintenance)
-	protected.HandleFunc("POST /api/v1/settings/maintenance", a.createMaintenance)
-	protected.HandleFunc("DELETE /api/v1/settings/maintenance/{id}", a.cancelMaintenance)
-	protected.HandleFunc("GET /api/v1/alerts/state", a.alertState)
-	protected.HandleFunc("PATCH /api/v1/alerts/read", a.setAlertsRead)
-	protected.HandleFunc("PATCH /api/v1/settings/notifications", a.saveNotificationPreferences)
-	protected.HandleFunc("GET /api/v1/usage/today", a.today)
-	protected.HandleFunc("GET /api/v1/usage/month", a.month)
-	protected.HandleFunc("GET /api/v1/usage/daily", a.daily)
-	protected.HandleFunc("GET /api/v1/usage/history", a.usageHistory)
-	protected.HandleFunc("GET /api/v1/usage/plan", a.planUsage)
-	protected.HandleFunc("GET /api/v1/devices", a.devices)
-	protected.HandleFunc("GET /api/v1/devices/{id}", a.device)
-	protected.HandleFunc("PATCH /api/v1/devices/{id}", a.updateDevice)
-	protected.HandleFunc("DELETE /api/v1/devices/{id}", a.archiveDevice)
-	protected.HandleFunc("POST /api/v1/devices/{id}/restore", a.restoreDevice)
-	protected.HandleFunc("POST /api/v1/devices/{id}/block", a.blockDevice)
-	protected.HandleFunc("DELETE /api/v1/devices/{id}/permanent", a.deleteDevice)
-	protected.HandleFunc("GET /api/v1/devices/{id}/history", a.deviceHistory)
-	protected.HandleFunc("GET /api/v1/settings/data-plan", a.getDataPlan)
-	protected.HandleFunc("PATCH /api/v1/settings/data-plan", a.saveDataPlan)
-	protected.HandleFunc("GET /api/v1/settings/report-schedule", a.getReportSchedule)
-	protected.HandleFunc("PATCH /api/v1/settings/report-schedule", a.saveReportSchedule)
-	protected.HandleFunc("GET /api/v1/reports", a.generatedReports)
-	protected.HandleFunc("GET /api/v1/reports/{id}", a.generatedReport)
-	protected.HandleFunc("GET /api/v1/export/backup", a.exportBackup)
+	for _, route := range a.protectedRoutes() {
+		protected.Handle(route.pattern, requireRole(route.role, route.handler))
+	}
 
-	auth := newAuthenticator(repository, redisClient, cfg.AuthSessionTTL, cfg.AuthCookieSecure)
+	auth := newAuthenticator(repository, redisClient, cfg.AuthSessionTTL, cfg.AuthCookieSecure, cfg.TrustedProxies)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", a.health)
 	mux.HandleFunc("POST /api/v1/auth/login", auth.login)
@@ -63,6 +37,57 @@ func New(logger *slog.Logger, repository *store.Store, redisClient *redis.Client
 	mux.HandleFunc("GET /api/v1/auth/session", auth.session)
 	mux.Handle("/api/v1/", auth.require(protected))
 	return withSecurityHeaders(withCORS(withRequestLog(logger, mux), cfg), cfg)
+}
+
+// protectedRoute is an authenticated endpoint together with the minimum role that may call it.
+type protectedRoute struct {
+	pattern string
+	role    store.Role
+	handler http.HandlerFunc
+}
+
+// protectedRoutes lists every authenticated endpoint with a deliberate minimum role.
+// SECURITY: this table is the authorization policy. Viewers may read everything and manage only
+// their own alert state; admins may change devices and settings and trigger collections; owners
+// alone may write to the router, delete devices forever and export the full database.
+func (a *api) protectedRoutes() []protectedRoute {
+	viewer, admin, owner := store.RoleViewer, store.RoleAdmin, store.RoleOwner
+	return []protectedRoute{
+		{"GET /api/v1/status", viewer, a.status},
+		{"GET /api/v1/router", viewer, a.routerCapabilities},
+		{"GET /api/v1/router/scan", viewer, a.latestRouterScan},
+		{"POST /api/v1/router/scan", admin, a.queueRouterScan},
+		{"POST /api/v1/collector/run", admin, a.collectNow},
+		{"GET /api/v1/collector/events", viewer, a.collectorEvents},
+		{"GET /api/v1/network-quality", viewer, a.networkQuality},
+		{"GET /api/v1/settings/maintenance", viewer, a.listMaintenance},
+		{"POST /api/v1/settings/maintenance", admin, a.createMaintenance},
+		{"DELETE /api/v1/settings/maintenance/{id}", admin, a.cancelMaintenance},
+		{"GET /api/v1/alerts", viewer, a.listAlerts},
+		{"GET /api/v1/alerts/state", viewer, a.alertState},
+		{"PATCH /api/v1/alerts/read", viewer, a.setAlertsRead},
+		{"PATCH /api/v1/settings/notifications", viewer, a.saveNotificationPreferences},
+		{"GET /api/v1/usage/today", viewer, a.today},
+		{"GET /api/v1/usage/month", viewer, a.month},
+		{"GET /api/v1/usage/daily", viewer, a.daily},
+		{"GET /api/v1/usage/history", viewer, a.usageHistory},
+		{"GET /api/v1/usage/plan", viewer, a.planUsage},
+		{"GET /api/v1/devices", viewer, a.devices},
+		{"GET /api/v1/devices/{id}", viewer, a.device},
+		{"PATCH /api/v1/devices/{id}", admin, a.updateDevice},
+		{"DELETE /api/v1/devices/{id}", admin, a.archiveDevice},
+		{"POST /api/v1/devices/{id}/restore", admin, a.restoreDevice},
+		{"POST /api/v1/devices/{id}/block", owner, a.blockDevice},
+		{"DELETE /api/v1/devices/{id}/permanent", owner, a.deleteDevice},
+		{"GET /api/v1/devices/{id}/history", viewer, a.deviceHistory},
+		{"GET /api/v1/settings/data-plan", viewer, a.getDataPlan},
+		{"PATCH /api/v1/settings/data-plan", admin, a.saveDataPlan},
+		{"GET /api/v1/settings/report-schedule", viewer, a.getReportSchedule},
+		{"PATCH /api/v1/settings/report-schedule", admin, a.saveReportSchedule},
+		{"GET /api/v1/reports", viewer, a.generatedReports},
+		{"GET /api/v1/reports/{id}", viewer, a.generatedReport},
+		{"GET /api/v1/export/backup", owner, a.exportBackup},
+	}
 }
 
 func (a *api) health(w http.ResponseWriter, r *http.Request) {

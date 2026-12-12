@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -36,7 +37,7 @@ func (a *api) daily(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	history, err := a.store.DailyUsageHistory(r.Context(), a.cfg.RouterAdapter, a.cfg.Timezone.String(), from, to.AddDate(0, 0, 1))
+	history, err := a.store.DailyUsageHistory(r.Context(), a.dataSource(r.Context()), a.cfg.Timezone.String(), from, to.AddDate(0, 0, 1))
 	if err != nil {
 		a.logger.Error("load daily usage", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "load daily usage"})
@@ -69,9 +70,9 @@ func (a *api) usageHistory(w http.ResponseWriter, r *http.Request) {
 		granularity = "day"
 	}
 	end := to.AddDate(0, 0, 1)
-	points, err := a.store.UsageHistory(r.Context(), a.cfg.RouterAdapter, a.cfg.Timezone.String(), granularity, from, end)
+	points, err := a.store.UsageHistory(r.Context(), a.dataSource(r.Context()), a.cfg.Timezone.String(), granularity, from, end)
 	if err != nil {
-		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		a.writeUsageHistoryError(w, err)
 		return
 	}
 	if r.URL.Query().Get("format") == "csv" {
@@ -89,8 +90,9 @@ func (a *api) usageHistory(w http.ResponseWriter, r *http.Request) {
 		items = append(items, map[string]any{"period": formatUsagePeriod(item.Period, granularity), "downloadBytes": item.DownloadBytes, "uploadBytes": item.UploadBytes, "totalBytes": value, "readingCount": item.ReadingCount})
 	}
 	duration := end.Sub(from)
-	previous, err := a.store.SummarizeUsage(r.Context(), a.cfg.RouterAdapter, from.Add(-duration), from)
+	previous, err := a.store.SummarizeUsage(r.Context(), a.dataSource(r.Context()), from.Add(-duration), from)
 	if err != nil {
+		a.logger.Error("summarize comparison usage", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "summarize comparison usage"})
 		return
 	}
@@ -100,6 +102,17 @@ func (a *api) usageHistory(w http.ResponseWriter, r *http.Request) {
 		change = float64(total-previousTotal) * 100 / float64(previousTotal)
 	}
 	writeJSON(w, 200, map[string]any{"from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly), "granularity": granularity, "totalBytes": total, "previousTotalBytes": previousTotal, "changePercentage": change, "points": items})
+}
+
+// writeUsageHistoryError answers 400 for an unsupported granularity. Any other error is a
+// server fault: it is logged, and the client gets a generic 500 without the error text.
+func (a *api) writeUsageHistoryError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrInvalidGranularity) {
+		writeJSON(w, 400, map[string]string{"error": "granularity must be hour, day, week, or month"})
+		return
+	}
+	a.logger.Error("load usage history", "error", err)
+	writeJSON(w, 500, map[string]string{"error": "load usage history"})
 }
 
 func writeUsageCSV(w http.ResponseWriter, from, to time.Time, granularity string, points []store.UsagePoint) {
@@ -146,7 +159,7 @@ func parseDateRange(r *http.Request, location *time.Location) (time.Time, time.T
 }
 
 func (a *api) usageSummary(w http.ResponseWriter, r *http.Request, start, end time.Time, period string) {
-	summary, err := a.store.SummarizeUsage(r.Context(), a.cfg.RouterAdapter, start, end)
+	summary, err := a.store.SummarizeUsage(r.Context(), a.dataSource(r.Context()), start, end)
 	if err != nil {
 		a.logger.Error("summarize usage", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "summarize usage"})

@@ -33,6 +33,7 @@ var huaweiCounterCandidates = []string{
 	"/html/bbsp/common/wan_list.asp", "/html/bbsp/common/wan_list_info.asp", "/html/bbsp/waninfo/waninfo.asp",
 	"/html/bbsp/userdevinfo/userdevinfo1.asp", "/html/bbsp/userdevinfo/getuserdevinfo.asp",
 	"/html/bbsp/common/lanuserinfo.asp", "/html/bbsp/common/GetLanUserDevInfo.asp",
+	huaweiDeviceInfoPath, // lists uptime field names, to confirm the uptime format (BUG-12)
 }
 
 // Discovery inspects only authenticated local resources and returns sanitized
@@ -63,7 +64,8 @@ func (h *HuaweiAdapter) Discovery(ctx context.Context) (HuaweiDiscovery, error) 
 			continue
 		}
 		fields := counterIdentifiers(page)
-		if len(fields) == 0 && strings.Contains(strings.ToLower(candidate), "user") {
+		if len(fields) == 0 && (strings.Contains(strings.ToLower(candidate), "user") ||
+			candidate == huaweiDeviceInfoPath) {
 			fields = relevantIdentifiers(page)
 		}
 		if len(fields) == 0 {

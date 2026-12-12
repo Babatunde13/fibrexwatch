@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -49,10 +50,51 @@ var huaweiWANStatsPaths = []string{
 	"/html/bbsp/common/get_wan_list_pppwanstat.asp",
 }
 
+// huaweiWANPaths lists every page that may carry WAN counters or service types.
+// The order matters: the first record found for a WAN wins.
+var huaweiWANPaths = append([]string{huaweiWANInfoPath, huaweiWANListInfoPath}, huaweiWANStatsPaths...)
+
 var (
 	ErrCredentialsRequired  = errors.New("Huawei router credentials are required")
 	ErrAuthenticationFailed = errors.New("Huawei router authentication failed")
+	// ErrLoginDeferred is returned, wrapped in a *LoginDeferredError, when a
+	// login is refused locally without contacting the ONT.
+	ErrLoginDeferred = errors.New("Huawei router login deferred")
+	// errLoginRejected marks a login the ONT explicitly refused (LoginFailedFlag
+	// or a LoginTimes failure count). Other ErrAuthenticationFailed cases, such
+	// as an error status or a bare bounce to the login page, are ambiguous: the
+	// ONT also does that while it boots.
+	errLoginRejected = fmt.Errorf("%w: router rejected the credentials", ErrAuthenticationFailed)
 )
+
+// huaweiLoginCooldown is how long logins are paused after the ONT explicitly
+// rejects one. The ONT also rejects logins while a person holds its single
+// admin session, so the pause is timed rather than permanent; it stays long
+// enough that retries cannot trip the firmware's LoginTimes lockout.
+const huaweiLoginCooldown = 15 * time.Minute
+
+// huaweiAmbiguousLoginCooldown is how long logins are paused after a login
+// fails without an explicit rejection marker, e.g. while the ONT is still
+// booting after a power cut. A genuine rejection is caught by the next
+// attempt's LoginFailedFlag/LoginTimes and then gets the full cooldown.
+const huaweiAmbiguousLoginCooldown = 2 * time.Minute
+
+// huaweiMinLoginInterval is the minimum time between two login attempts of one
+// adapter, whatever the outcome of the previous attempt.
+const huaweiMinLoginInterval = 60 * time.Second
+
+// LoginDeferredError reports that a login was not attempted, and when the next
+// attempt will be allowed.
+type LoginDeferredError struct {
+	RetryAt time.Time
+	Reason  string
+}
+
+func (e *LoginDeferredError) Error() string {
+	return fmt.Sprintf("%s: %s until %s", ErrLoginDeferred, e.Reason, e.RetryAt.Format(time.RFC3339))
+}
+
+func (e *LoginDeferredError) Unwrap() error { return ErrLoginDeferred }
 
 // HuaweiAdapter performs read-only discovery and counter collection against
 // the ONT web interface.
@@ -63,7 +105,9 @@ type HuaweiAdapter struct {
 	password      string
 	authMu        sync.Mutex
 	authenticated bool
-	authErr       error
+	now           func() time.Time // injectable clock for login pacing
+	lastLoginAt   time.Time        // start of the last login attempt
+	cooldownUntil time.Time        // no login before this, after a rejection
 	landingPath   string
 	landingBody   string
 	writesEnabled bool // see WithRouterWrites; MAC-filter blocking is the only write
@@ -75,6 +119,9 @@ type HuaweiAdapter struct {
 	lastWANSources       map[string]string
 	lastWANByServiceType bool
 	wanRejections        int
+	wanPlan              *huaweiWANPlan // nil when the next poll must read every WAN page
+
+	uptime huaweiUptimeState // see uptimeSeconds; backs off after a failed read
 }
 
 // huaweiWANRebaselineAfter is how many consecutive WAN readings may be rejected
@@ -82,6 +129,10 @@ type HuaweiAdapter struct {
 // collection recover, after a few minutes of polls, from a WAN that the ISP
 // removed or renumbered, instead of failing until the worker restarts.
 const huaweiWANRebaselineAfter = 5
+
+// huaweiWANFullFetchInterval is how often every WAN page is read again, to
+// notice a WAN that appeared on a page the reduced polls skip.
+const huaweiWANFullFetchInterval = time.Hour
 
 type sessionDiagnostic struct {
 	responseCookies int
@@ -113,6 +164,7 @@ func NewHuaweiAdapter(baseURL string, insecureTLS bool, username, password strin
 		client:   &http.Client{Timeout: 8 * time.Second, Transport: transport, Jar: jar},
 		username: username,
 		password: password,
+		now:      time.Now,
 	}
 	for _, opt := range opts {
 		opt(adapter)
@@ -124,36 +176,61 @@ func (h *HuaweiAdapter) HasCredentials() bool {
 	return h.username != "" && h.password != ""
 }
 
-// Authenticate establishes one router session per process. Permanent
-// authentication failures are cached to avoid triggering the MTN firmware's
-// login lockout. Transient failures are retried by the collector, whose
-// collection schedule provides bounded backoff.
+// WithClock replaces the clock used to pace login attempts. It is meant for
+// tests.
+func WithClock(now func() time.Time) HuaweiAdapterOption {
+	return func(h *HuaweiAdapter) {
+		h.now = now
+	}
+}
+
+// Authenticate establishes one router session per process. Login attempts are
+// paced to avoid triggering the MTN firmware's login lockout: attempts are at
+// least huaweiMinLoginInterval apart, and a credential rejection pauses logins
+// for huaweiLoginCooldown. A paced attempt returns a *LoginDeferredError
+// without contacting the ONT.
 func (h *HuaweiAdapter) Authenticate(ctx context.Context) error {
 	h.authMu.Lock()
 	defer h.authMu.Unlock()
 	if h.authenticated {
 		return nil
 	}
-	if isPermanentAuthenticationError(h.authErr) {
-		return h.authErr
-	}
-	h.authErr = h.authenticate(ctx)
-	h.authenticated = h.authErr == nil
-	return h.authErr
-}
-
-func isPermanentAuthenticationError(err error) bool {
-	return errors.Is(err, ErrCredentialsRequired) || errors.Is(err, ErrAuthenticationFailed)
+	return h.login(ctx)
 }
 
 func (h *HuaweiAdapter) reauthenticate(ctx context.Context) error {
 	h.authMu.Lock()
 	defer h.authMu.Unlock()
 	h.authenticated = false
-	h.authErr = nil
-	h.authErr = h.authenticate(ctx)
-	h.authenticated = h.authErr == nil
-	return h.authErr
+	return h.login(ctx)
+}
+
+// login performs one paced login attempt. The caller must hold authMu.
+func (h *HuaweiAdapter) login(ctx context.Context) error {
+	if !h.HasCredentials() {
+		return ErrCredentialsRequired
+	}
+	now := h.now()
+	if now.Before(h.cooldownUntil) {
+		return &LoginDeferredError{RetryAt: h.cooldownUntil, Reason: "router rejected the last login"}
+	}
+	if !h.lastLoginAt.IsZero() {
+		if next := h.lastLoginAt.Add(huaweiMinLoginInterval); now.Before(next) {
+			return &LoginDeferredError{RetryAt: next, Reason: "minimum login interval"}
+		}
+	}
+	h.lastLoginAt = now
+	err := h.authenticate(ctx)
+	switch {
+	case errors.Is(err, errLoginRejected):
+		h.cooldownUntil = now.Add(huaweiLoginCooldown)
+	case errors.Is(err, ErrAuthenticationFailed):
+		h.cooldownUntil = now.Add(huaweiAmbiguousLoginCooldown)
+	}
+	h.authenticated = err == nil
+	// The ONT may have rebooted or changed; read every WAN page again.
+	h.setWANPlan(nil)
+	return err
 }
 
 func (h *HuaweiAdapter) authenticate(ctx context.Context) error {
@@ -195,9 +272,11 @@ func (h *HuaweiAdapter) authenticate(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read login response: %w", err)
 	}
+	if loginFailureFlag.Match(body) || loginTimes.Match(body) {
+		return errLoginRejected
+	}
 	if response.StatusCode >= http.StatusBadRequest ||
-		strings.HasSuffix(response.Request.URL.Path, "/login.asp") ||
-		loginFailureFlag.Match(body) || loginTimes.Match(body) {
+		strings.HasSuffix(response.Request.URL.Path, "/login.asp") {
 		return ErrAuthenticationFailed
 	}
 	landingPath := response.Request.URL.Path
@@ -327,6 +406,7 @@ func splitJavaScriptArgs(input string) []string {
 type huaweiWANCounter struct {
 	Domain   string
 	Source   string // record type the counters came from, e.g. WanEthStats
+	Page     int    // index of the document the counters came from
 	Download uint64
 	Upload   uint64
 	// Err is set when the record could not be parsed. It fails the reading
@@ -341,6 +421,9 @@ type huaweiWANSelection struct {
 	// ByServiceType reports whether the WAN list exposed a service type for
 	// the counted connections. When false, every de-duplicated WAN was counted.
 	ByServiceType bool
+	// ServicePages are the indexes of the documents that supplied the service
+	// types of the counted connections.
+	ServicePages []int
 }
 
 // huaweiWANServiceTokens are the values the ONT uses in X_HW_SERVICELIST,
@@ -369,7 +452,7 @@ func parseHuaweiWANStats(document string) (download, upload uint64, err error) {
 // parseHuaweiWANCounterRecords extracts one counter record per WAN domain.
 //
 // WanEthStats records are read before WaninfoStats records, each in document
-// order, and the first record seen for a domain wins. A fixed source per
+// order across all documents, and the first record seen for a domain wins. A fixed source per
 // domain keeps successive readings comparable; taking the larger of two
 // sources could switch between a 32-bit and a 64-bit counter between polls.
 //
@@ -377,40 +460,41 @@ func parseHuaweiWANStats(document string) (download, upload uint64, err error) {
 // script code) are not data and are ignored. A record with an empty domain is
 // an error. A record whose counters cannot be parsed is kept with Err set:
 // skipping it would shrink the total and look like a counter reset.
-func parseHuaweiWANCounterRecords(document string) ([]huaweiWANCounter, error) {
+func parseHuaweiWANCounterRecords(documents ...string) ([]huaweiWANCounter, error) {
 	type counterRecord struct {
 		name          string
-		matches       [][]string
+		call          *regexp.Regexp
 		receivedIndex int
 		sentIndex     int
 	}
 	recordsByType := []counterRecord{
 		// WanEthStats(domain, BytesReceived, PacketsReceived, BytesSent, PacketsSent)
-		{name: "WanEthStats", matches: wanEthStatsCall.FindAllStringSubmatch(document, -1), receivedIndex: 1, sentIndex: 3},
+		{name: "WanEthStats", call: wanEthStatsCall, receivedIndex: 1, sentIndex: 3},
 		// WaninfoStats(domain, BytesSent, BytesReceived, ...)
-		{name: "WaninfoStats", matches: wanInfoStatsCall.FindAllStringSubmatch(document, -1), receivedIndex: 2, sentIndex: 1},
+		{name: "WaninfoStats", call: wanInfoStatsCall, receivedIndex: 2, sentIndex: 1},
 	}
 	records := make([]huaweiWANCounter, 0)
 	seen := make(map[string]struct{})
 	for _, recordType := range recordsByType {
-		for _, match := range recordType.matches {
-			if len(match) != 2 {
-				continue
+		for page, document := range documents {
+			for _, match := range recordType.call.FindAllStringSubmatch(document, -1) {
+				args := splitJavaScriptArgs(match[1])
+				if !isJavaScriptStringLiteral(args[0]) {
+					continue
+				}
+				domain := normalizeHuaweiWANDomain(args[0])
+				if domain == "" {
+					return nil, fmt.Errorf("Huawei %s record has an empty WAN domain", recordType.name)
+				}
+				if _, exists := seen[domain]; exists {
+					continue
+				}
+				seen[domain] = struct{}{}
+				record := parseHuaweiWANCounter(recordType.name, domain, args,
+					recordType.receivedIndex, recordType.sentIndex)
+				record.Page = page
+				records = append(records, record)
 			}
-			args := splitJavaScriptArgs(match[1])
-			if !isJavaScriptStringLiteral(args[0]) {
-				continue
-			}
-			domain := normalizeHuaweiWANDomain(args[0])
-			if domain == "" {
-				return nil, fmt.Errorf("Huawei %s record has an empty WAN domain", recordType.name)
-			}
-			if _, exists := seen[domain]; exists {
-				continue
-			}
-			seen[domain] = struct{}{}
-			records = append(records, parseHuaweiWANCounter(recordType.name, domain, args,
-				recordType.receivedIndex, recordType.sentIndex))
 		}
 	}
 	if len(records) == 0 {
@@ -503,13 +587,23 @@ func huaweiWANServiceList(value string) map[string]struct{} {
 }
 
 // selectHuaweiInternetWANs returns the de-duplicated WAN counters that carry
-// internet traffic. TR-069 management, VoIP and IPTV WANs are excluded.
-func selectHuaweiInternetWANs(document string) (huaweiWANSelection, error) {
-	records, err := parseHuaweiWANCounterRecords(document)
+// internet traffic. TR-069 management, VoIP and IPTV WANs are excluded. The
+// first document that gives a WAN's counters or service types wins.
+func selectHuaweiInternetWANs(documents ...string) (huaweiWANSelection, error) {
+	records, err := parseHuaweiWANCounterRecords(documents...)
 	if err != nil {
 		return huaweiWANSelection{}, err
 	}
-	services := parseHuaweiWANServiceTypes(document)
+	services := make(map[string]map[string]struct{})
+	servicePage := make(map[string]int)
+	for page, document := range documents {
+		for domain, found := range parseHuaweiWANServiceTypes(document) {
+			if _, exists := services[domain]; !exists {
+				services[domain] = found
+				servicePage[domain] = page
+			}
+		}
+	}
 	typed := false
 	for _, record := range records {
 		if _, ok := services[record.Domain]; ok {
@@ -527,11 +621,13 @@ func selectHuaweiInternetWANs(document string) (huaweiWANSelection, error) {
 		return huaweiWANSelection{Counters: records}, nil
 	}
 	selected := make([]huaweiWANCounter, 0, len(records))
+	servicePages := make([]int, 0, len(records))
 	for _, record := range records {
 		// A WAN with no known service type is excluded once others are typed,
 		// because it cannot be shown to carry internet traffic.
 		if _, internet := services[record.Domain]["INTERNET"]; internet {
 			selected = append(selected, record)
+			servicePages = append(servicePages, servicePage[record.Domain])
 		}
 	}
 	if len(selected) == 0 {
@@ -540,7 +636,7 @@ func selectHuaweiInternetWANs(document string) (huaweiWANSelection, error) {
 	if err := huaweiWANCountersError(selected); err != nil {
 		return huaweiWANSelection{}, err
 	}
-	return huaweiWANSelection{Counters: selected, ByServiceType: true}, nil
+	return huaweiWANSelection{Counters: selected, ByServiceType: true, ServicePages: servicePages}, nil
 }
 
 // huaweiWANCountersError returns the first parse error among counters.
@@ -714,35 +810,202 @@ func (h *HuaweiAdapter) ConnectionCounters(ctx context.Context) (TrafficCounters
 	return h.connectionCounters(ctx)
 }
 
+// connectionCounters reads the WAN counters, then the uptime.
+//
+// RecordedAt is when the counters were sampled, not when the poll finished: see
+// huaweiWANReading.sampledAt.
 func (h *HuaweiAdapter) connectionCounters(ctx context.Context) (TrafficCounters, error) {
-	page, err := h.fetchPage(ctx, huaweiWANInfoPath)
+	startedAt := h.now()
+	reading, pageCount, err := h.readWAN(ctx)
+	// The uptime read that follows is not part of the WAN duration or page count.
+	slog.Debug("Huawei WAN poll finished",
+		"duration", h.now().Sub(startedAt), "pages", pageCount, "failed", err != nil)
 	if err != nil {
-		return TrafficCounters{}, fmt.Errorf("fetch Huawei WAN counters: %w", err)
+		return TrafficCounters{}, err
 	}
-	wanList, err := h.fetchPage(ctx, huaweiWANListInfoPath)
+	download, upload, err := sumHuaweiWANCounters(reading.selection.Counters)
 	if err != nil {
-		return TrafficCounters{}, fmt.Errorf("fetch Huawei WAN counter data: %w", err)
+		return TrafficCounters{}, err
 	}
-	documents := []string{page, wanList}
-	for _, statsPath := range huaweiWANStatsPaths {
-		statsPage, fetchErr := h.fetchPage(ctx, statsPath)
-		if fetchErr != nil {
-			return TrafficCounters{}, fmt.Errorf("fetch Huawei WAN statistics (%s): %w", statsPath, fetchErr)
+	// Read after the WAN reading succeeds; an unknown uptime (0) never fails it.
+	uptime := h.uptimeSeconds(ctx)
+	return TrafficCounters{
+		RecordedAt: reading.sampledAt(), DownloadBytes: download, UploadBytes: upload, UptimeSeconds: uptime,
+	}, nil
+}
+
+// huaweiWANPage is one fetched WAN page.
+type huaweiWANPage struct {
+	path string
+	body string
+	// sampledAt is the midpoint of the request, the best estimate of when the
+	// ONT read its counters: it is off by at most half the request duration.
+	sampledAt time.Time
+}
+
+// huaweiWANReading is a WAN selection with the pages it was parsed from.
+type huaweiWANReading struct {
+	pages     []huaweiWANPage
+	selection huaweiWANSelection
+}
+
+// sampledAt returns the sample time of the page that supplied the counted
+// WAN's counters. When WANs from several pages are summed it is the latest of
+// those pages, so that no part of the total was counted after the timestamp.
+// Pages that supplied no counted counters are ignored.
+func (r huaweiWANReading) sampledAt() time.Time {
+	var latest time.Time
+	for _, counter := range r.selection.Counters {
+		if at := r.pages[counter.Page].sampledAt; at.After(latest) {
+			latest = at
 		}
-		documents = append(documents, statsPage)
 	}
-	selection, err := selectHuaweiInternetWANs(strings.Join(documents, "\n"))
+	return latest
+}
+
+// huaweiWANOrigin is where a counted WAN's counters were found.
+type huaweiWANOrigin struct {
+	source string
+	path   string
+}
+
+// origins maps each counted WAN domain to where its counters were found.
+func (r huaweiWANReading) origins() map[string]huaweiWANOrigin {
+	origins := make(map[string]huaweiWANOrigin, len(r.selection.Counters))
+	for _, counter := range r.selection.Counters {
+		origins[counter.Domain] = huaweiWANOrigin{
+			source: counter.Source, path: r.pages[counter.Page].path,
+		}
+	}
+	return origins
+}
+
+// huaweiWANPlan is the reduced set of pages to read between full fetches, and
+// the selection they must reproduce. It never holds service types: those are
+// read again on every poll, so a WAN that becomes TR-069 is not counted.
+type huaweiWANPlan struct {
+	paths         []string
+	origins       map[string]huaweiWANOrigin
+	byServiceType bool
+	fullFetchAt   time.Time
+}
+
+// newHuaweiWANPlan returns the pages that supplied the counters and service
+// types of a full reading, or nil when that is every page.
+func newHuaweiWANPlan(reading huaweiWANReading, fullFetchAt time.Time) *huaweiWANPlan {
+	needed := make(map[string]struct{})
+	for _, counter := range reading.selection.Counters {
+		needed[reading.pages[counter.Page].path] = struct{}{}
+	}
+	for _, page := range reading.selection.ServicePages {
+		needed[reading.pages[page].path] = struct{}{}
+	}
+	if !reading.selection.ByServiceType {
+		// Keep reading the WAN list, so that service types missing from this
+		// reading are noticed as soon as they appear.
+		needed[huaweiWANListInfoPath] = struct{}{}
+	}
+	if len(needed) == len(huaweiWANPaths) {
+		return nil
+	}
+	plan := &huaweiWANPlan{
+		origins:       reading.origins(),
+		byServiceType: reading.selection.ByServiceType,
+		fullFetchAt:   fullFetchAt,
+	}
+	for _, path := range huaweiWANPaths {
+		if _, ok := needed[path]; ok {
+			plan.paths = append(plan.paths, path)
+		}
+	}
+	return plan
+}
+
+// matches reports whether a reduced reading counted exactly the WANs of the
+// full reading, each from the same page and record type.
+func (p *huaweiWANPlan) matches(reading huaweiWANReading) bool {
+	return reading.selection.ByServiceType == p.byServiceType &&
+		maps.Equal(reading.origins(), p.origins)
+}
+
+func (h *HuaweiAdapter) setWANPlan(plan *huaweiWANPlan) {
+	h.wanMu.Lock()
+	defer h.wanMu.Unlock()
+	h.wanPlan = plan
+}
+
+// readWAN returns an accepted WAN reading and the number of pages requested.
+//
+// It reads only the pages in the current plan when there is one. If those do
+// not reproduce the planned selection, or the plan is older than
+// huaweiWANFullFetchInterval, it reads every page, and only that full reading
+// is judged by acceptWANSelection. A page that cannot be fetched fails the poll
+// without a full fetch, which would need the same page.
+func (h *HuaweiAdapter) readWAN(ctx context.Context) (huaweiWANReading, int, error) {
+	h.wanMu.Lock()
+	plan := h.wanPlan
+	h.wanMu.Unlock()
+
+	requested := 0
+	if plan != nil && h.now().Sub(plan.fullFetchAt) < huaweiWANFullFetchInterval {
+		pages, count, err := h.fetchWANPages(ctx, plan.paths)
+		requested += count
+		if err != nil {
+			return huaweiWANReading{}, requested, err
+		}
+		reading, err := newHuaweiWANReading(pages)
+		if err == nil && plan.matches(reading) {
+			return reading, requested, h.acceptWANSelection(reading.selection)
+		}
+		slog.Debug("Huawei WAN pages changed; reading every WAN page", "error", err)
+	}
+
+	// Stays unset unless the full reading is accepted.
+	h.setWANPlan(nil)
+	fullFetchAt := h.now()
+	pages, count, err := h.fetchWANPages(ctx, huaweiWANPaths)
+	requested += count
 	if err != nil {
-		return TrafficCounters{}, err
+		return huaweiWANReading{}, requested, err
 	}
-	if err := h.acceptWANSelection(selection); err != nil {
-		return TrafficCounters{}, err
-	}
-	download, upload, err := sumHuaweiWANCounters(selection.Counters)
+	reading, err := newHuaweiWANReading(pages)
 	if err != nil {
-		return TrafficCounters{}, err
+		return huaweiWANReading{}, requested, err
 	}
-	return TrafficCounters{RecordedAt: time.Now(), DownloadBytes: download, UploadBytes: upload}, nil
+	if err := h.acceptWANSelection(reading.selection); err != nil {
+		return huaweiWANReading{}, requested, err
+	}
+	h.setWANPlan(newHuaweiWANPlan(reading, fullFetchAt))
+	return reading, requested, nil
+}
+
+// fetchWANPages reads the pages in order and returns them with the number of
+// requests made, which includes a failed one.
+func (h *HuaweiAdapter) fetchWANPages(ctx context.Context, paths []string) ([]huaweiWANPage, int, error) {
+	pages := make([]huaweiWANPage, 0, len(paths))
+	for _, path := range paths {
+		startedAt := h.now()
+		body, err := h.fetchPage(ctx, path)
+		if err != nil {
+			return nil, len(pages) + 1, fmt.Errorf("fetch Huawei WAN counters (%s): %w", path, err)
+		}
+		pages = append(pages, huaweiWANPage{
+			path: path, body: body, sampledAt: startedAt.Add(h.now().Sub(startedAt) / 2),
+		})
+	}
+	return pages, len(pages), nil
+}
+
+func newHuaweiWANReading(pages []huaweiWANPage) (huaweiWANReading, error) {
+	documents := make([]string, len(pages))
+	for i, page := range pages {
+		documents[i] = page.body
+	}
+	selection, err := selectHuaweiInternetWANs(documents...)
+	if err != nil {
+		return huaweiWANReading{}, err
+	}
+	return huaweiWANReading{pages: pages, selection: selection}, nil
 }
 
 // acceptWANSelection rejects a reading that lacks a WAN counted by the last

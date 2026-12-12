@@ -49,12 +49,21 @@ func (a *api) deleteDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) blockDevice(w http.ResponseWriter, r *http.Request) {
-	if a.cfg.RouterAdapter != "huawei-web" {
+	// Blocking needs writes enabled on the worker, which executes the block and
+	// reports it in its capability row, and on this API process (see
+	// buildRouterCapabilityView).
+	capabilities, err := a.routerCapabilityView(r.Context())
+	if err != nil {
+		a.logger.Error("load router capabilities for block", "error", err)
+		writeJSON(w, 500, map[string]string{"error": "load router capabilities"})
+		return
+	}
+	if capabilities.Adapter != "huawei-web" {
 		writeJSON(w, 409, map[string]string{"error": "device blocking is unavailable for this router adapter"})
 		return
 	}
-	if !a.cfg.RouterWritesEnabled {
-		writeJSON(w, 409, map[string]string{"error": "device blocking is disabled: router writes are off (set ROUTER_WRITES_ENABLED=true to allow MAC-filter changes)"})
+	if !capabilities.DeviceBlocking {
+		writeJSON(w, 409, map[string]string{"error": "device blocking is disabled: router writes are off (set ROUTER_WRITES_ENABLED=true for both the API and the worker to allow MAC-filter changes)"})
 		return
 	}
 	id, err := deviceID(r)
@@ -213,7 +222,7 @@ func (a *api) deviceHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	days := make([]day, 0, len(history))
 	for _, item := range history {
-		days = append(days, day{item.Date.Format(time.DateOnly), item.FirstSeenAt.Format(time.RFC3339), item.LastSeenAt.Format(time.RFC3339), item.OnlineSamples, item.TotalSamples, item.OnlineSessions, item.OnlineSamples * int64(a.cfg.CollectionInterval.Seconds())})
+		days = append(days, day{item.Date.Format(time.DateOnly), item.FirstSeenAt.Format(time.RFC3339), item.LastSeenAt.Format(time.RFC3339), item.OnlineSamples, item.TotalSamples, item.OnlineSessions, item.OnlineSeconds})
 	}
 	type usageDay struct {
 		Date          string `json:"date"`
@@ -231,7 +240,11 @@ func (a *api) deviceHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	usageReason := ""
 	if len(usageDays) == 0 {
-		usageReason = "This router does not expose persistent per-device byte counters. Exact device usage requires a compatible gateway such as OpenWrt, OPNsense, or pfSense."
+		capabilities, err := a.routerCapabilityView(r.Context())
+		if err != nil {
+			a.logger.Error("load router capabilities for usage reason", "error", err)
+		}
+		usageReason = deviceUsageReason(false, capabilities.PerDeviceCounters)
 	}
 	writeJSON(w, 200, map[string]any{
 		"deviceId": id, "from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly), "days": days, "events": presenceEvents,

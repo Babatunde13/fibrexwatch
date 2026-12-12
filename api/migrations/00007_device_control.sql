@@ -1,3 +1,4 @@
+-- +goose Up
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS device_control_requests (

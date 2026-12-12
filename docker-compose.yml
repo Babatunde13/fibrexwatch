@@ -1,9 +1,24 @@
 services:
   redis:
     image: redis:8-alpine
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # The append-only file keeps sessions and login-attempt counters across restarts. With
+    # everysec, a crash can lose about the last second of writes. RDB snapshots add nothing here.
+    # SECURITY: keep noeviction. Evicting a login counter would silently lift that limit. Every key
+    # expires on its own, and if memory is ever capped, refused writes make logins fail closed.
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory-policy
+      - noeviction
     ports:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - fibrex_redis:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -27,18 +42,16 @@ services:
       retries: 10
 
   migrate:
-    image: postgres:17-alpine
+    # Applies pending goose migrations (embedded in the binary) and records them in
+    # goose_db_version. See api/cmd/migrate/README.md.
+    build:
+      context: ./api
+      dockerfile: Dockerfile.migrate
     depends_on:
       postgres:
         condition: service_healthy
-    volumes:
-      - ./api/migrations:/migrations:ro
     environment:
-      PGPASSWORD: ${POSTGRES_PASSWORD}
-    command:
-      - /bin/sh
-      - -c
-      - for migration in /migrations/*.sql; do psql -v ON_ERROR_STOP=1 -h postgres -U ${POSTGRES_USER} -d ${POSTGRES_DB} -f "$$migration"; done
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
     restart: "no"
 
   api:
@@ -51,6 +64,12 @@ services:
       API_ADDRESS: 0.0.0.0:8080
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       REDIS_URL: redis://redis:6379/0
+      # Believe X-Forwarded-For only from the web container's fixed address, not from the whole
+      # subnet or the Docker gateway. Overrides TRUSTED_PROXIES from .env.
+      TRUSTED_PROXIES: ${PROXY_SUBNET_PREFIX:-172.31.255}.10
+    networks:
+      - default
+      - proxy
     depends_on:
       postgres:
         condition: service_healthy
@@ -90,6 +109,11 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${WEB_PORT:-5173}:80"
+    # Only on the proxy network, so the API always sees nginx at this address. nginx does not need
+    # to reach PostgreSQL or Redis.
+    networks:
+      proxy:
+        ipv4_address: ${PROXY_SUBNET_PREFIX:-172.31.255}.10
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/healthz"]
@@ -97,5 +121,18 @@ services:
       timeout: 5s
       retries: 5
 
+networks:
+  # Dedicated to web-to-API traffic. The subnet is fixed so that the API can trust one known address.
+  # ip_range limits automatic addresses to .0-.7, so no other container can be given .10.
+  proxy:
+    ipam:
+      config:
+        - subnet: ${PROXY_SUBNET_PREFIX:-172.31.255}.0/28
+          ip_range: ${PROXY_SUBNET_PREFIX:-172.31.255}.0/29
+          gateway: ${PROXY_SUBNET_PREFIX:-172.31.255}.1
+
 volumes:
   fibrex_postgres:
+  # SECURITY: holds live session data (usernames and token hashes, never raw tokens). Do not share,
+  # back up or commit its contents.
+  fibrex_redis:

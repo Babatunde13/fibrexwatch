@@ -8,6 +8,7 @@ import {
   IconRestore,
   IconTrash,
 } from '@tabler/icons-react'
+import { useRole } from '../role'
 import type { Device, RouterCapabilities } from '../types'
 
 export function DeviceActions({
@@ -29,7 +30,9 @@ export function DeviceActions({
   onDelete: (device: Device) => void
   onBlock: (device: Device) => void
 }) {
+  const { canAdmin, isOwner } = useRole()
   if (device.archivedAt) {
+    if (!canAdmin) return null
     return (
       <div className="row-actions">
         <Menu
@@ -53,13 +56,15 @@ export function DeviceActions({
             >
               Restore
             </Menu.Item>
-            <Menu.Item
-              color="red"
-              leftSection={<IconTrash size={16} />}
-              onClick={() => onDelete(device)}
-            >
-              Delete forever
-            </Menu.Item>
+            {isOwner && (
+              <Menu.Item
+                color="red"
+                leftSection={<IconTrash size={16} />}
+                onClick={() => onDelete(device)}
+              >
+                Delete forever
+              </Menu.Item>
+            )}
           </Menu.Dropdown>
         </Menu>
       </div>
@@ -78,49 +83,53 @@ export function DeviceActions({
           <IconHistory size={18} />
         </ActionIcon>
       </Tooltip>
-      <Tooltip label="Edit">
-        <ActionIcon
-          variant="subtle"
-          color="gray"
-          aria-label="Edit device"
-          onClick={() => onEdit(device)}
-        >
-          <IconEdit size={18} />
-        </ActionIcon>
-      </Tooltip>
-      <Menu
-        shadow="md"
-        width={190}
-        position="bottom-end"
-      >
-        <Menu.Target>
+      {canAdmin && (
+        <Tooltip label="Edit">
           <ActionIcon
             variant="subtle"
             color="gray"
-            aria-label="More device actions"
+            aria-label="Edit device"
+            onClick={() => onEdit(device)}
           >
-            <IconDotsVertical size={18} />
+            <IconEdit size={18} />
           </ActionIcon>
-        </Menu.Target>
-        <Menu.Dropdown>
-          {capabilities?.deviceBlocking && !device.blockedAt && (
-            <Menu.Item
-              color="red"
-              leftSection={<IconBan size={16} />}
-              disabled={device.blockPending}
-              onClick={() => onBlock(device)}
+        </Tooltip>
+      )}
+      {canAdmin && (
+        <Menu
+          shadow="md"
+          width={190}
+          position="bottom-end"
+        >
+          <Menu.Target>
+            <ActionIcon
+              variant="subtle"
+              color="gray"
+              aria-label="More device actions"
             >
-              {device.blockPending ? 'Block queued' : 'Block Wi-Fi'}
+              <IconDotsVertical size={18} />
+            </ActionIcon>
+          </Menu.Target>
+          <Menu.Dropdown>
+            {isOwner && capabilities?.deviceBlocking && !device.blockedAt && (
+              <Menu.Item
+                color="red"
+                leftSection={<IconBan size={16} />}
+                disabled={device.blockPending}
+                onClick={() => onBlock(device)}
+              >
+                {device.blockPending ? 'Block queued' : 'Block Wi-Fi'}
+              </Menu.Item>
+            )}
+            <Menu.Item
+              leftSection={<IconArchive size={16} />}
+              onClick={() => onArchive(device)}
+            >
+              Hide device
             </Menu.Item>
-          )}
-          <Menu.Item
-            leftSection={<IconArchive size={16} />}
-            onClick={() => onArchive(device)}
-          >
-            Hide device
-          </Menu.Item>
-        </Menu.Dropdown>
-      </Menu>
+          </Menu.Dropdown>
+        </Menu>
+      )}
     </div>
   )
 }
