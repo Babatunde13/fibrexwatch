@@ -1,3 +1,4 @@
+-- +goose Up
 CREATE TABLE IF NOT EXISTS worker_status (
     source TEXT PRIMARY KEY,
     instance_id TEXT NOT NULL,

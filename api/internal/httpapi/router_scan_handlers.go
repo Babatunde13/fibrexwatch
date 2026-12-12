@@ -6,11 +6,12 @@ import (
 )
 
 func (a *api) queueRouterScan(w http.ResponseWriter, r *http.Request) {
-	if a.cfg.RouterAdapter != "huawei-web" {
+	source := a.dataSource(r.Context())
+	if source != "huawei-web" {
 		writeJSON(w, 409, map[string]string{"error": "router inspection is not supported by this adapter"})
 		return
 	}
-	id, err := a.store.QueueRouterScan(r.Context(), a.cfg.RouterAdapter)
+	id, err := a.store.QueueRouterScan(r.Context(), source)
 	if err != nil {
 		a.logger.Error("queue router scan", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "queue router scan"})
@@ -29,7 +30,7 @@ func (a *api) latestRouterScan(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = parsed
 	}
-	scans, err := a.store.ListRouterScans(r.Context(), a.cfg.RouterAdapter, limit)
+	scans, err := a.store.ListRouterScans(r.Context(), a.dataSource(r.Context()), limit)
 	if err != nil {
 		a.logger.Error("load router scans", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "load router scans"})

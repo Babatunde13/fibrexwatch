@@ -8,25 +8,10 @@ import (
 	"github.com/local/mtn-fibrex/api/internal/router"
 )
 
-func (s *Store) ListDevices(ctx context.Context, includeArchived bool, sortBy, direction string) ([]DeviceSummary, error) {
-	sortExpressions := map[string]string{
-		"name":      "coalesce(nullif(d.display_name,''),nullif(d.hostname,''),d.mac_address)",
-		"lastSeen":  "d.last_seen_at",
-		"firstSeen": "d.first_seen_at",
-		"status":    "coalesce(reading.online,false)",
-		"ipAddress": "address.ip_address",
-		"owner":     "d.owner_name",
-		"category":  "d.category",
-		"ssid":      "d.current_ssid",
-	}
-	sortExpression, ok := sortExpressions[sortBy]
-	if !ok {
-		return nil, fmt.Errorf("unsupported device sort %q", sortBy)
-	}
-	if direction != "asc" && direction != "desc" {
-		return nil, fmt.Errorf("unsupported device sort direction %q", direction)
-	}
-	query := fmt.Sprintf(`
+// deviceSummarySelect is the select list and joins shared by ListDevices and
+// GetDevice, so both return identical fields. Callers append the where clause
+// (and ordering). Columns must stay in step with scanDeviceSummary.
+const deviceSummarySelect = `
 		select
 			d.id,
 			d.mac_address,
@@ -68,7 +53,39 @@ func (s *Store) ListDevices(ctx context.Context, includeArchived bool, sortBy, d
 			where device_id=d.id
 			order by recorded_at desc
 			limit 1
-		) reading on true
+		) reading on true`
+
+// rowScanner is satisfied by both pgx.Row and pgx.Rows.
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanDeviceSummary(row rowScanner, d *DeviceSummary) error {
+	return row.Scan(&d.ID, &d.MACAddress, &d.Hostname, &d.DisplayName, &d.Manufacturer,
+		&d.OwnerName, &d.Category, &d.IPAddress, &d.SSIDName, &d.ConnectionType,
+		&d.FirstSeenAt, &d.LastSeenAt, &d.Online, &d.StatusAt, &d.ArchivedAt, &d.BlockedAt,
+		&d.BlockPending)
+}
+
+func (s *Store) ListDevices(ctx context.Context, includeArchived bool, sortBy, direction string) ([]DeviceSummary, error) {
+	sortExpressions := map[string]string{
+		"name":      "coalesce(nullif(d.display_name,''),nullif(d.hostname,''),d.mac_address)",
+		"lastSeen":  "d.last_seen_at",
+		"firstSeen": "d.first_seen_at",
+		"status":    "coalesce(reading.online,false)",
+		"ipAddress": "address.ip_address",
+		"owner":     "d.owner_name",
+		"category":  "d.category",
+		"ssid":      "d.current_ssid",
+	}
+	sortExpression, ok := sortExpressions[sortBy]
+	if !ok {
+		return nil, fmt.Errorf("unsupported device sort %q", sortBy)
+	}
+	if direction != "asc" && direction != "desc" {
+		return nil, fmt.Errorf("unsupported device sort direction %q", direction)
+	}
+	query := deviceSummarySelect + fmt.Sprintf(`
 		where ($1 or d.archived_at is null)
 		order by d.archived_at nulls first,%s %s nulls last,d.id asc`,
 		sortExpression, direction)
@@ -80,7 +97,7 @@ func (s *Store) ListDevices(ctx context.Context, includeArchived bool, sortBy, d
 	devices := make([]DeviceSummary, 0)
 	for rows.Next() {
 		var d DeviceSummary
-		if err := rows.Scan(&d.ID, &d.MACAddress, &d.Hostname, &d.DisplayName, &d.Manufacturer, &d.OwnerName, &d.Category, &d.IPAddress, &d.SSIDName, &d.ConnectionType, &d.FirstSeenAt, &d.LastSeenAt, &d.Online, &d.StatusAt, &d.ArchivedAt, &d.BlockedAt, &d.BlockPending); err != nil {
+		if err := scanDeviceSummary(rows, &d); err != nil {
 			return nil, fmt.Errorf("scan device: %w", err)
 		}
 		devices = append(devices, d)
@@ -91,17 +108,19 @@ func (s *Store) ListDevices(ctx context.Context, includeArchived bool, sortBy, d
 	return devices, nil
 }
 
+// GetDevice returns one device, archived or not, with the same computed fields
+// as ListDevices. It returns nil, nil when no device has the given id.
 func (s *Store) GetDevice(ctx context.Context, id int64) (*DeviceSummary, error) {
-	devices, err := s.ListDevices(ctx, true, "name", "asc")
+	var d DeviceSummary
+	err := scanDeviceSummary(s.db.QueryRow(ctx, deviceSummarySelect+`
+		where d.id=$1`, id), &d)
+	if isNoRows(err) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("get device: %w", err)
 	}
-	for i := range devices {
-		if devices[i].ID == id {
-			return &devices[i], nil
-		}
-	}
-	return nil, nil
+	return &d, nil
 }
 
 func (s *Store) DeviceAddresses(ctx context.Context, id int64) ([]DeviceAddress, error) {
@@ -172,28 +191,121 @@ func (s *Store) DeleteDevice(ctx context.Context, id int64) (bool, error) {
 	}
 	return command.RowsAffected() == 1, nil
 }
-func (s *Store) DeviceHistory(ctx context.Context, id int64, timezone string, start, end time.Time) ([]DeviceHistoryDay, error) {
-	rows, err := s.db.Query(ctx, `
+
+// deviceHistorySQL summarizes one device's presence per local day. Parameters: device id,
+// range start, range end (exclusive), time zone, and the longest gap in seconds that one
+// online sample may stand for.
+//
+// device_readings holds online samples plus offline rows only around transitions (older
+// data has an offline row per poll), so the number of polls, the denominator for coverage,
+// comes from successful router readings taken since the device was first seen.
+//
+// The samples include the last one before the range: it tells whether a range that starts
+// online continues an earlier session, and covers the time up to the first sample inside.
+// Each online sample counts as online until the next sample, or until now for the newest,
+// but for no longer than the cap, so worker downtime does not count as online time. These
+// spans are clipped to the range and split where they cross local midnight. The cap must stay
+// well below a day, so that a span touches at most two local days (see maxOnlineSampleSpan).
+const deviceHistorySQL = `
 		with samples as (
 			select
 				recorded_at,
 				online,
-				lag(online,1,false) over (order by recorded_at) as previously_online
-			from device_readings
-			where device_id=$1
-				and recorded_at >= $2
-				and recorded_at < $3
+				lag(online,1,false) over (order by recorded_at) as previously_online,
+				lead(recorded_at,1,now()) over (order by recorded_at) as next_at
+			from (
+				(
+					select recorded_at,online
+					from device_readings
+					where device_id=$1 and recorded_at<$2
+					order by recorded_at desc
+					limit 1
+				)
+				union all
+				select recorded_at,online
+				from device_readings
+				where device_id=$1 and recorded_at>=$2 and recorded_at<$3
+			) as ranged
+		),
+		sample_days as (
+			select
+				date_trunc('day',recorded_at at time zone $4)::date as day,
+				min(recorded_at) as first_at,
+				max(recorded_at) as last_at,
+				count(*) filter (where online) as online_samples,
+				count(*) as samples,
+				count(*) filter (where online and not previously_online) as sessions
+			from samples
+			where recorded_at>=$2
+			group by 1
+		),
+		spans as (
+			select
+				lo,
+				hi,
+				date_trunc('day',lo at time zone $4) as first_day,
+				date_trunc('day',hi at time zone $4) as last_day
+			from (
+				select
+					greatest(recorded_at,$2) as lo,
+					least(next_at,recorded_at+make_interval(secs => $5),$3) as hi
+				from samples
+				where online
+			) as clipped
+			where hi>lo
+		),
+		pieces as (
+			select first_day::date as day,extract(epoch from hi-lo) as seconds
+			from spans
+			where first_day=last_day
+			union all
+			select
+				d.day::date,
+				extract(epoch from least(hi,(d.day+interval '1 day') at time zone $4)
+					- greatest(lo,d.day at time zone $4))
+			from spans
+			cross join lateral (values (first_day),(last_day)) as d(day)
+			where first_day<>last_day
+		),
+		online_days as (
+			select day,round(sum(seconds))::bigint as seconds
+			from pieces
+			group by 1
+		),
+		poll_days as (
+			select
+				date_trunc('day',r.recorded_at at time zone $4)::date as day,
+				min(r.recorded_at) as first_at,
+				max(r.recorded_at) as last_at,
+				count(*) as polls
+			from router_readings r
+			join devices d on d.id=$1
+			where r.collection_status='ok'
+				and r.recorded_at >= greatest($2,d.first_seen_at)
+				and r.recorded_at < $3
+			group by 1
 		)
 		select
-			date_trunc('day',recorded_at at time zone $4)::date,
-			min(recorded_at),
-			max(recorded_at),
-			count(*) filter (where online),
-			count(*),
-			count(*) filter (where online and not previously_online)
-		from samples
-		group by 1
-		order by 1`, id, start, end, timezone)
+			coalesce(s.day,p.day),
+			least(s.first_at,p.first_at),
+			greatest(s.last_at,p.last_at),
+			coalesce(s.online_samples,0),
+			greatest(coalesce(s.samples,0),coalesce(p.polls,0)),
+			coalesce(s.sessions,0),
+			coalesce(o.seconds,0)
+		from sample_days s
+		full join poll_days p on p.day=s.day
+		left join online_days o on o.day=coalesce(s.day,p.day)
+		order by 1`
+
+// maxOnlineSampleSpan bounds the online time one sample may stand for when the collection
+// interval is very long; deviceHistorySQL relies on it being well below a day.
+const maxOnlineSampleSpan = 12 * time.Hour
+
+// DeviceHistory returns the device's daily presence in [start, end), by local day.
+func (s *Store) DeviceHistory(ctx context.Context, id int64, timezone string, start, end time.Time) ([]DeviceHistoryDay, error) {
+	sampleSpan := min(estimatedGapThreshold(s.collectionInterval), maxOnlineSampleSpan)
+	rows, err := s.db.Query(ctx, deviceHistorySQL, id, start, end, timezone, sampleSpan.Seconds())
 	if err != nil {
 		return nil, fmt.Errorf("query device history: %w", err)
 	}
@@ -201,7 +313,7 @@ func (s *Store) DeviceHistory(ctx context.Context, id int64, timezone string, st
 	items := make([]DeviceHistoryDay, 0)
 	for rows.Next() {
 		var item DeviceHistoryDay
-		if err := rows.Scan(&item.Date, &item.FirstSeenAt, &item.LastSeenAt, &item.OnlineSamples, &item.TotalSamples, &item.OnlineSessions); err != nil {
+		if err := rows.Scan(&item.Date, &item.FirstSeenAt, &item.LastSeenAt, &item.OnlineSamples, &item.TotalSamples, &item.OnlineSessions, &item.OnlineSeconds); err != nil {
 			return nil, fmt.Errorf("scan device history: %w", err)
 		}
 		items = append(items, item)
@@ -210,16 +322,12 @@ func (s *Store) DeviceHistory(ctx context.Context, id int64, timezone string, st
 }
 
 func (s *Store) DeviceUsageHistory(ctx context.Context, id int64, timezone string, start, end time.Time) ([]DeviceUsageDay, error) {
-	rows, err := s.db.Query(ctx, `
-		select
-			date_trunc('day',ended_at at time zone $4)::date,
-			coalesce(sum(download_bytes),0),
-			coalesce(sum(upload_bytes),0),
-			count(*)
-		from usage_intervals
-		where device_id=$1 and ended_at>$2 and ended_at<=$3
-		group by 1
-		order by 1`, id, start, end, timezone)
+	// Bytes are split across days in proportion to time, as for connection usage (BUG-11).
+	query := `
+		select bucket::date,download_bytes,upload_bytes,reading_count
+		from (` + usageBucketsSQL("day", "device_id=$1") + `) as daily
+		order by 1`
+	rows, err := s.db.Query(ctx, query, id, start, end, timezone)
 	if err != nil {
 		return nil, fmt.Errorf("query device usage history: %w", err)
 	}
@@ -327,13 +435,7 @@ func (s *Store) RecordDevices(ctx context.Context, devices []router.Device, reco
 		return fmt.Errorf("begin device transaction: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	if _, err = tx.Exec(ctx, `
-		insert into device_readings (device_id,recorded_at,online)
-		select id,$1,false from devices
-		on conflict (device_id,recorded_at)
-		do update set online=false`, recordedAt); err != nil {
-		return fmt.Errorf("mark absent devices offline: %w", err)
-	}
+	onlineIDs := make([]int64, 0, len(devices))
 	for _, device := range devices {
 		var id int64
 		// The ONT also lists devices it remembers but that are offline. Only an
@@ -380,13 +482,45 @@ func (s *Store) RecordDevices(ctx context.Context, devices []router.Device, reco
 				return fmt.Errorf("upsert device address: %w", err)
 			}
 		}
+		if !device.Online {
+			continue
+		}
+		onlineIDs = append(onlineIDs, id)
 		if _, err = tx.Exec(ctx, `
 			insert into device_readings (device_id,recorded_at,online)
-			values ($1,$2,$3)
+			values ($1,$2,true)
 			on conflict (device_id,recorded_at)
-			do update set online=excluded.online`, id, recordedAt, device.Online); err != nil {
+			do update set online=true`, id, recordedAt); err != nil {
 			return fmt.Errorf("insert device reading: %w", err)
 		}
+	}
+	// Offline is stored only around transitions, so the table no longer grows
+	// with every device ever seen times every poll. A device that is absent or
+	// offline now gets an offline row only while one of its two latest readings
+	// is online: the poll it goes offline and the one after. Two rows keep the
+	// two-sample debounce in derivePresenceEvents working, and a device already
+	// offline for two polls (including archived and long-gone ones) gets
+	// nothing. Archived devices are not skipped outright, so one archived while
+	// online still gets its closing rows instead of showing online forever.
+	if _, err = tx.Exec(ctx, `
+		insert into device_readings (device_id,recorded_at,online)
+		select d.id,$1,false
+		from devices d
+		cross join lateral (
+			select bool_or(recent.online) as recently_online
+			from (
+				select online
+				from device_readings
+				where device_id=d.id and recorded_at<=$1
+				order by recorded_at desc
+				limit 2
+			) recent
+		) latest
+		where latest.recently_online
+			and d.id <> all($2::bigint[])
+		on conflict (device_id,recorded_at)
+		do update set online=false`, recordedAt, onlineIDs); err != nil {
+		return fmt.Errorf("mark devices offline: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit device transaction: %w", err)
@@ -394,9 +528,17 @@ func (s *Store) RecordDevices(ctx context.Context, devices []router.Device, reco
 	return nil
 }
 
-// RecordDeviceCounters stores cumulative per-client counters and converts them
-// into exact usage intervals. Adapters without this capability never call it.
-func (s *Store) RecordDeviceCounters(ctx context.Context, source string, counters []router.DeviceTrafficCounters) error {
+// RecordDeviceCounters stores cumulative per-client counters and converts them into usage
+// intervals. Adapters without this capability never call it.
+//
+// snapshotAt is the timestamp passed to RecordDevices in the same poll. Counters are only
+// added to the reading stored there and never create one, because a row of their own would
+// be an extra presence sample. A device without a reading at snapshotAt (offline, or its
+// device list failed) is skipped; its next stored counters cover the skipped time.
+func (s *Store) RecordDeviceCounters(ctx context.Context, source string, counters []router.DeviceTrafficCounters, snapshotAt time.Time) error {
+	// PostgreSQL keeps microseconds. Without this, a retry would look newer than the stored
+	// snapshot by its lost nanoseconds and insert an empty usage interval, which fails.
+	snapshotAt = snapshotAt.Truncate(time.Microsecond)
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin device counter transaction: %w", err)
@@ -410,33 +552,39 @@ func (s *Store) RecordDeviceCounters(ctx context.Context, source string, counter
 			}
 			return fmt.Errorf("find counter device: %w", err)
 		}
-		var previousAt time.Time
-		var previousDownload, previousUpload uint64
+		var previous router.TrafficCounters
 		err := tx.QueryRow(ctx, `
 			select recorded_at,download_total_bytes,upload_total_bytes
 			from device_readings
 			where device_id=$1 and download_total_bytes is not null and upload_total_bytes is not null
 			order by recorded_at desc limit 1 for update`, deviceID).
-			Scan(&previousAt, &previousDownload, &previousUpload)
+			Scan(&previous.RecordedAt, &previous.DownloadBytes, &previous.UploadBytes)
 		if err != nil && !isNoRows(err) {
 			return fmt.Errorf("select previous device counter: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `
-			insert into device_readings (device_id,recorded_at,download_total_bytes,upload_total_bytes,online)
-			values ($1,$2,$3,$4,true)
-			on conflict (device_id,recorded_at) do update set
-				download_total_bytes=excluded.download_total_bytes,
-				upload_total_bytes=excluded.upload_total_bytes`, deviceID, counter.RecordedAt, counter.DownloadBytes, counter.UploadBytes); err != nil {
-			return fmt.Errorf("insert device counter: %w", err)
-		}
-		if previousAt.IsZero() || !counter.RecordedAt.After(previousAt) {
+		hasPrevious := err == nil
+		// A retried snapshot is already stored together with its usage interval.
+		if hasPrevious && !snapshotAt.After(previous.RecordedAt) {
 			continue
 		}
-		download, upload := deviceCounterDelta(previousDownload, previousUpload, counter.DownloadBytes, counter.UploadBytes)
+		updated, err := tx.Exec(ctx, `
+			update device_readings
+			set download_total_bytes=$3,upload_total_bytes=$4
+			where device_id=$1 and recorded_at=$2`, deviceID, snapshotAt, counter.DownloadBytes, counter.UploadBytes)
+		if err != nil {
+			return fmt.Errorf("store device counter: %w", err)
+		}
+		if updated.RowsAffected() == 0 || !hasPrevious {
+			continue
+		}
+		current := router.TrafficCounters{
+			RecordedAt: snapshotAt, DownloadBytes: counter.DownloadBytes, UploadBytes: counter.UploadBytes,
+		}
+		delta, estimated := deviceCounterUsage(previous, current, s.collectionInterval)
 		if _, err := tx.Exec(ctx, `
 			insert into usage_intervals
 				(device_id,started_at,ended_at,download_bytes,upload_bytes,estimated,source)
-			values ($1,$2,$3,$4,$5,false,$6)`, deviceID, previousAt, counter.RecordedAt, download, upload, source); err != nil {
+			values ($1,$2,$3,$4,$5,$6,$7)`, deviceID, previous.RecordedAt, snapshotAt, delta.DownloadBytes, delta.UploadBytes, estimated, source); err != nil {
 			return fmt.Errorf("insert device usage interval: %w", err)
 		}
 	}
@@ -446,14 +594,13 @@ func (s *Store) RecordDeviceCounters(ctx context.Context, source string, counter
 	return nil
 }
 
-func deviceCounterDelta(previousDownload, previousUpload, currentDownload, currentUpload uint64) (uint64, uint64) {
-	download := currentDownload
-	upload := currentUpload
-	if currentDownload >= previousDownload {
-		download -= previousDownload
-	}
-	if currentUpload >= previousUpload {
-		upload -= previousUpload
-	}
-	return download, upload
+// deviceCounterUsage converts two cumulative device readings into interval usage with the
+// same wrap and reset rules as the connection counters, and reports whether it is an
+// estimate. That is the case after a gap, and after a reset, where traffic before the reset
+// is lost. Resets get no collector event: a router may restart a client's counters on every
+// reconnect, and a counter_reset event also raises a router-wide alert.
+func deviceCounterUsage(previous, current router.TrafficCounters, interval time.Duration) (router.Delta, bool) {
+	delta := router.CalculateDelta(previous, current, router.DefaultMaxBytesPerSecond)
+	elapsed := current.RecordedAt.Sub(previous.RecordedAt)
+	return delta, delta.Reset || isEstimatedInterval(elapsed, interval)
 }

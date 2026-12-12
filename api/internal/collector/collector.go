@@ -21,12 +21,36 @@ type Collector struct {
 	location *time.Location
 	status   store.WorkerStatus
 	loaded   bool
+	// readings is the store used by collect and its result bookkeeping. It is the
+	// same store as above, narrowed so tests can run without Postgres.
+	readings collectionStore
+	// deviceFailing tracks the device-capability state so that device failure and
+	// recovery events are recorded on state changes only, not on every interval.
+	deviceFailing bool
+}
+
+// collectionStore is the subset of the store that collection and result recording use.
+type collectionStore interface {
+	RecordConnectionReading(context.Context, string, router.TrafficCounters) error
+	RecordDevices(context.Context, []router.Device, time.Time) error
+	RecordDeviceCounters(context.Context, string, []router.DeviceTrafficCounters, time.Time) error
+	RecordCollectorEvent(ctx context.Context, eventType, detail string) error
+	RecordCollectorEventAt(ctx context.Context, eventType, detail string, occurredAt time.Time) error
+	UpdateWorkerStatus(context.Context, store.WorkerStatus) error
+}
+
+// collectionResult holds the outcome of each router capability in one collection.
+// wan decides collection success and backoff; devices covers the device list and
+// per-device counters, which are optional and never fail the collection.
+type collectionResult struct {
+	wan     error
+	devices error
 }
 
 func New(logger *slog.Logger, repository *store.Store, adapter router.Adapter, source string, interval time.Duration, location *time.Location) *Collector {
 	now := time.Now()
 	return &Collector{
-		logger: logger, store: repository, adapter: adapter, source: source, interval: interval, location: location,
+		logger: logger, store: repository, readings: repository, adapter: adapter, source: source, interval: interval, location: location,
 		status: store.WorkerStatus{Source: source, InstanceID: fmt.Sprintf("%s:%d", hostname(), os.Getpid()), StartedAt: now, HeartbeatAt: now},
 	}
 }
@@ -78,11 +102,12 @@ func (c *Collector) Run(ctx context.Context) {
 
 func (c *Collector) RunOnce(ctx context.Context) error {
 	c.loadPreviousStatus(ctx)
-	c.runScheduledReport(ctx)
 	c.runDeviceControl(ctx)
 	c.runRouterScan(ctx)
 	err := c.collect(ctx)
 	c.recordResult(ctx, err)
+	// Reports wait for the first reading after a period closes, which may be this one.
+	c.runScheduledReport(ctx)
 	return err
 }
 
@@ -205,13 +230,13 @@ func (c *Collector) recordResult(ctx context.Context, collectionErr error) {
 		c.status.ConsecutiveFailures++
 		c.logger.Error("collect router data", "error", collectionErr, "consecutiveFailures", c.status.ConsecutiveFailures)
 		if c.status.ConsecutiveFailures == 1 {
-			if err := c.store.RecordCollectorEvent(ctx, "collection_failed", collectionErr.Error()); err != nil {
+			if err := c.readings.RecordCollectorEvent(ctx, "collection_failed", collectionErr.Error()); err != nil {
 				c.logger.Error("store collector event", "error", err)
 			}
 			c.recordEventAt(ctx, "collection_interrupted", "Collection stopped after the router became unreachable.", now)
 		}
 	}
-	if err := c.store.UpdateWorkerStatus(ctx, c.status); err != nil {
+	if err := c.readings.UpdateWorkerStatus(ctx, c.status); err != nil {
 		c.logger.Error("store worker status", "error", err)
 	}
 }
@@ -240,7 +265,7 @@ func (c *Collector) recordRecovery(ctx context.Context, recoveredAt time.Time, d
 }
 
 func (c *Collector) recordEventAt(ctx context.Context, eventType, message string, occurredAt time.Time) {
-	if err := c.store.RecordCollectorEventAt(ctx, eventType, message, occurredAt); err != nil {
+	if err := c.readings.RecordCollectorEventAt(ctx, eventType, message, occurredAt); err != nil {
 		c.logger.Error("store collector event", "eventType", eventType, "error", err)
 	}
 }
@@ -266,32 +291,73 @@ func formatDuration(duration time.Duration) string {
 	return fmt.Sprintf("%dm", remainingMinutes)
 }
 
+// collect reads the router and returns the WAN error only. A WAN success counts as a
+// successful collection even if device data could not be read; device failures are
+// recorded as their own lower-severity events instead.
 func (c *Collector) collect(ctx context.Context) error {
+	result := c.collectCapabilities(ctx)
+	if result.wan == nil {
+		c.recordDeviceResult(ctx, result.devices)
+	}
+	return result.wan
+}
+
+// collectCapabilities collects WAN counters, then device data when the WAN reading
+// was stored. Device collection is skipped after a WAN failure.
+func (c *Collector) collectCapabilities(ctx context.Context) collectionResult {
 	reading, err := c.adapter.ConnectionCounters(ctx)
 	if err != nil {
-		return fmt.Errorf("collect router counters: %w", err)
+		return collectionResult{wan: fmt.Errorf("collect router counters: %w", err)}
 	}
-	if err := c.store.RecordConnectionReading(ctx, c.source, reading); err != nil {
-		return fmt.Errorf("store router counters: %w", err)
+	if err := c.readings.RecordConnectionReading(ctx, c.source, reading); err != nil {
+		return collectionResult{wan: fmt.Errorf("store router counters: %w", err)}
 	}
+	c.logger.Debug("router counters collected", "recordedAt", reading.RecordedAt)
+	return collectionResult{devices: c.collectDevices(ctx, reading.RecordedAt)}
+}
+
+// collectDevices collects the device list and per-device counters independently, so
+// one failing does not skip the other. Unsupported capabilities are not errors.
+func (c *Collector) collectDevices(ctx context.Context, recordedAt time.Time) error {
+	var listErr, countersErr error
 	devices, err := c.adapter.ConnectedDevices(ctx)
-	if err != nil && err != router.ErrCapabilityUnsupported {
-		return fmt.Errorf("collect connected devices: %w", err)
+	if err != nil && !errors.Is(err, router.ErrCapabilityUnsupported) {
+		listErr = fmt.Errorf("collect connected devices: %w", err)
 	} else if err == nil {
-		if err := c.store.RecordDevices(ctx, devices, reading.RecordedAt); err != nil {
-			return fmt.Errorf("store connected devices: %w", err)
+		if err := c.readings.RecordDevices(ctx, devices, recordedAt); err != nil {
+			listErr = fmt.Errorf("store connected devices: %w", err)
 		}
 	}
 	deviceCounters, err := c.adapter.DeviceCounters(ctx)
-	if err != nil && err != router.ErrCapabilityUnsupported {
-		return fmt.Errorf("collect device counters: %w", err)
+	if err != nil && !errors.Is(err, router.ErrCapabilityUnsupported) {
+		countersErr = fmt.Errorf("collect device counters: %w", err)
 	} else if err == nil {
-		if err := c.store.RecordDeviceCounters(ctx, c.source, deviceCounters); err != nil {
-			return fmt.Errorf("store device counters: %w", err)
+		if err := c.readings.RecordDeviceCounters(ctx, c.source, deviceCounters, recordedAt); err != nil {
+			countersErr = fmt.Errorf("store device counters: %w", err)
 		}
 	}
-	c.logger.Debug("router counters collected", "recordedAt", reading.RecordedAt)
-	return nil
+	if listErr != nil && countersErr != nil {
+		return fmt.Errorf("%w; %w", listErr, countersErr)
+	}
+	return errors.Join(listErr, countersErr)
+}
+
+// recordDeviceResult logs every device collection failure but records a collector
+// event only when the device state changes, to avoid one event per interval.
+func (c *Collector) recordDeviceResult(ctx context.Context, deviceErr error) {
+	if deviceErr != nil {
+		c.logger.Warn("collect router device data", "error", deviceErr)
+		if !c.deviceFailing {
+			c.deviceFailing = true
+			message := "WAN readings were saved, but device data could not be collected: " + deviceErr.Error()
+			c.recordEventAt(ctx, "device_collection_failed", message, time.Now())
+		}
+		return
+	}
+	if c.deviceFailing {
+		c.deviceFailing = false
+		c.recordEventAt(ctx, "device_collection_recovered", "Device data collection resumed.", time.Now())
+	}
 }
 
 func hostname() string {

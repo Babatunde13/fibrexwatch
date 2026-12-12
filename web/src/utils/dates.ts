@@ -12,3 +12,11 @@ export const monthRange = (month: string) => {
 }
 
 export const initialMonthRange = monthRange(currentMonth)
+
+export function relativeTime(value: Date, now: number) {
+  const seconds = Math.max(0, Math.round((now - value.getTime()) / 1000))
+  if (seconds < 10) return 'just now'
+  if (seconds < 60) return `${seconds}s ago`
+  const minutes = Math.floor(seconds / 60)
+  return `${minutes}m ago`
+}

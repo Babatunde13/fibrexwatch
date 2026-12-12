@@ -10,9 +10,11 @@ import {
   IconShieldCheck,
 } from '@tabler/icons-react'
 import { getRouterScan, runRouterScan } from '../api'
+import { useRole } from '../role'
 import type { RouterScan } from '../types'
 
 export function RouterInspectorPage() {
+  const { canAdmin } = useRole()
   const [scan, setScan] = useState<RouterScan | null>(null)
   const [history, setHistory] = useState<RouterScan[]>([])
   const [loading, setLoading] = useState(true)
@@ -108,6 +110,8 @@ export function RouterInspectorPage() {
           ml="auto"
           color="dark"
           loading={running}
+          disabled={!canAdmin}
+          title={canAdmin ? undefined : 'Requires the admin role'}
           leftSection={<IconFileSearch size={17} />}
           onClick={() => void startScan()}
         >

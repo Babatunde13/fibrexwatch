@@ -88,13 +88,38 @@ func TestHuaweiAuthenticateRequiresCredentials(t *testing.T) {
 	}
 }
 
-func TestHuaweiAuthenticateRetriesTransientFailure(t *testing.T) {
-	adapter, err := NewHuaweiAdapter("http://router.test", false, "admin", "secret")
+// fakeClock is a manually advanced clock for login pacing tests.
+type fakeClock struct{ now time.Time }
+
+func (c *fakeClock) Now() time.Time { return c.now }
+
+func (c *fakeClock) Advance(d time.Duration) { c.now = c.now.Add(d) }
+
+func newPacedTestAdapter(t *testing.T, transport roundTripFunc) (*HuaweiAdapter, *fakeClock) {
+	t.Helper()
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	adapter, err := NewHuaweiAdapter("http://router.test", false, "admin", "secret", WithClock(clock.Now))
 	if err != nil {
 		t.Fatal(err)
 	}
+	adapter.client.Transport = transport
+	return adapter, clock
+}
+
+func assertLoginDeferred(t *testing.T, err error, wantRetryAt time.Time) {
+	t.Helper()
+	var deferred *LoginDeferredError
+	if !errors.As(err, &deferred) || !errors.Is(err, ErrLoginDeferred) {
+		t.Fatalf("error = %v, want LoginDeferredError", err)
+	}
+	if !deferred.RetryAt.Equal(wantRetryAt) {
+		t.Fatalf("retry at = %v, want %v", deferred.RetryAt, wantRetryAt)
+	}
+}
+
+func TestHuaweiAuthenticateRetriesTransientFailureAfterMinimumInterval(t *testing.T) {
 	var tokenCalls int
-	adapter.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	adapter, clock := newPacedTestAdapter(t, func(r *http.Request) (*http.Response, error) {
 		body := ""
 		switch r.URL.Path {
 		case "/asp/GetRandCount.asp":
@@ -110,10 +135,17 @@ func TestHuaweiAuthenticateRetriesTransientFailure(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})
+	start := clock.Now()
 
-	if err := adapter.Authenticate(context.Background()); err == nil {
-		t.Fatal("expected transient authentication failure")
+	if err := adapter.Authenticate(context.Background()); err == nil || errors.Is(err, ErrLoginDeferred) {
+		t.Fatalf("error = %v, want transient authentication failure", err)
 	}
+	clock.Advance(huaweiMinLoginInterval - time.Second)
+	assertLoginDeferred(t, adapter.Authenticate(context.Background()), start.Add(huaweiMinLoginInterval))
+	if tokenCalls != 1 {
+		t.Fatalf("token calls = %d within minimum interval, want 1", tokenCalls)
+	}
+	clock.Advance(time.Second)
 	if err := adapter.Authenticate(context.Background()); err != nil {
 		t.Fatalf("retry authentication: %v", err)
 	}
@@ -122,30 +154,101 @@ func TestHuaweiAuthenticateRetriesTransientFailure(t *testing.T) {
 	}
 }
 
-func TestHuaweiAuthenticateCachesPermanentFailure(t *testing.T) {
-	adapter, err := NewHuaweiAdapter("http://router.test", false, "admin", "secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var requestCalls int
-	adapter.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		requestCalls++
+func TestHuaweiReauthenticateRespectsMinimumInterval(t *testing.T) {
+	var loginCalls int
+	adapter, clock := newPacedTestAdapter(t, func(r *http.Request) (*http.Response, error) {
 		body := "test-token"
 		if r.URL.Path == "/login.cgi" {
-			body = `LoginFailedFlag = '1'`
+			loginCalls++
+			body = ""
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})
+	start := clock.Now()
+
+	if err := adapter.Authenticate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(10 * time.Second)
+	assertLoginDeferred(t, adapter.reauthenticate(context.Background()), start.Add(huaweiMinLoginInterval))
+	if loginCalls != 1 {
+		t.Fatalf("login calls = %d, want 1", loginCalls)
+	}
+	clock.Advance(huaweiMinLoginInterval)
+	if err := adapter.reauthenticate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if loginCalls != 2 {
+		t.Fatalf("login calls = %d, want 2", loginCalls)
+	}
+}
+
+func TestHuaweiAuthenticateCoolsDownAfterRejection(t *testing.T) {
+	var requestCalls int
+	reject := true
+	adapter, clock := newPacedTestAdapter(t, func(r *http.Request) (*http.Response, error) {
+		requestCalls++
+		body := "test-token"
+		if r.URL.Path == "/login.cgi" {
+			body = ""
+			if reject {
+				body = `LoginFailedFlag = '1'`
+			}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	start := clock.Now()
 
 	if err := adapter.Authenticate(context.Background()); !errors.Is(err, ErrAuthenticationFailed) {
 		t.Fatalf("first error = %v, want ErrAuthenticationFailed", err)
 	}
 	firstRequestCount := requestCalls
-	if err := adapter.Authenticate(context.Background()); !errors.Is(err, ErrAuthenticationFailed) {
-		t.Fatalf("second error = %v, want ErrAuthenticationFailed", err)
-	}
+	// Both the regular and the session-renewal path must honour the cooldown,
+	// including after the minimum interval has passed.
+	clock.Advance(5 * time.Minute)
+	assertLoginDeferred(t, adapter.Authenticate(context.Background()), start.Add(huaweiLoginCooldown))
+	assertLoginDeferred(t, adapter.reauthenticate(context.Background()), start.Add(huaweiLoginCooldown))
+	clock.Advance(huaweiLoginCooldown - 5*time.Minute - time.Second)
+	assertLoginDeferred(t, adapter.Authenticate(context.Background()), start.Add(huaweiLoginCooldown))
 	if requestCalls != firstRequestCount {
-		t.Fatalf("request calls = %d after cached failure, want %d", requestCalls, firstRequestCount)
+		t.Fatalf("request calls = %d during cooldown, want %d", requestCalls, firstRequestCount)
+	}
+
+	clock.Advance(time.Second)
+	reject = false
+	if err := adapter.Authenticate(context.Background()); err != nil {
+		t.Fatalf("authentication after cooldown: %v", err)
+	}
+	if requestCalls == firstRequestCount {
+		t.Fatal("authentication after cooldown did not contact the router")
+	}
+}
+
+// A booting ONT can answer the login with an error status or a bounce to its
+// login page without a rejection marker; that must not cost the full cooldown.
+func TestHuaweiAuthenticateShortCooldownForAmbiguousFailure(t *testing.T) {
+	booting := true
+	adapter, clock := newPacedTestAdapter(t, func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, "test-token"
+		if r.URL.Path == "/login.cgi" {
+			body = ""
+			if booting {
+				status = http.StatusServiceUnavailable
+			}
+		}
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	start := clock.Now()
+
+	if err := adapter.Authenticate(context.Background()); !errors.Is(err, ErrAuthenticationFailed) {
+		t.Fatalf("first error = %v, want ErrAuthenticationFailed", err)
+	}
+	clock.Advance(huaweiMinLoginInterval)
+	assertLoginDeferred(t, adapter.Authenticate(context.Background()), start.Add(huaweiAmbiguousLoginCooldown))
+	clock.Advance(huaweiAmbiguousLoginCooldown - huaweiMinLoginInterval)
+	booting = false
+	if err := adapter.Authenticate(context.Background()); err != nil {
+		t.Fatalf("authentication after short cooldown: %v", err)
 	}
 }
 

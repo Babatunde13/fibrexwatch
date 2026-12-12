@@ -1,3 +1,4 @@
+-- +goose Up
 CREATE TABLE IF NOT EXISTS data_plan_settings (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     allowance_bytes BIGINT NOT NULL DEFAULT 0 CHECK (allowance_bytes >= 0),

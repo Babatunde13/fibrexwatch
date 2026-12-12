@@ -8,8 +8,11 @@ import type {
   NetworkQualityHistory,
   RouterCapabilities,
   RouterScan,
+  ServerAlert,
   SystemStatus,
 } from '../types'
+
+type AlertReadUpdate = { updated: number; read: boolean; readUpTo: string | null }
 
 export const getSystemStatus = () => get<SystemStatus>('/api/v1/status')
 export const getRouterCapabilities = () => get<RouterCapabilities>('/api/v1/router')
@@ -31,9 +34,14 @@ export const createMaintenance = (input: {
 }) => postJSON<MaintenanceWindow>('/api/v1/settings/maintenance', input)
 export const cancelMaintenance = (id: number) =>
   remove<{ cancelled: boolean }>(`/api/v1/settings/maintenance/${id}`)
+export const getAlerts = (limit = 100) =>
+  get<{ alerts: ServerAlert[]; hasMore: boolean }>(`/api/v1/alerts?limit=${limit}`)
 export const getAlertState = () => get<AlertState>('/api/v1/alerts/state')
 export const setAlertsRead = (alertKeys: string[], read: boolean) =>
-  patch<{ updated: number; read: boolean }>('/api/v1/alerts/read', { alertKeys, read })
+  patch<AlertReadUpdate>('/api/v1/alerts/read', { alertKeys, read })
+/** Marks every alert at or before `readUpTo` (RFC 3339) read. The server caps it at now. */
+export const markAllAlertsRead = (readUpTo: string) =>
+  patch<AlertReadUpdate>('/api/v1/alerts/read', { read: true, readUpTo })
 export const saveNotificationPreferences = (
   preferences: Omit<NotificationPreferences, 'updatedAt'>,
 ) => patch<NotificationPreferences>('/api/v1/settings/notifications', preferences)

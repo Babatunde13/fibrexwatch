@@ -3,6 +3,7 @@
 api/bin/
 api/logs/
 api/run/
+api/migrate
 api/server
 api/worker
 api/users

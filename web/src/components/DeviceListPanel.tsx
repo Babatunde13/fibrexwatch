@@ -25,14 +25,18 @@ import { DeviceActions } from './DeviceActions'
 import { DeviceCards } from './DeviceCards'
 
 type StatusFilter = 'all' | 'online' | 'offline'
-type DeviceView = 'network' | 'archived'
+export type DeviceView = 'network' | 'archived'
 type BandFilter = 'all' | Device['connectionBand']
 export type AlertStatus = 'default' | 'granted' | 'denied' | 'unsupported'
 type Props = {
   devices: Device[]
+  /** False until hidden devices were requested, so their count is not known yet. */
+  hiddenLoaded: boolean
+  view: DeviceView
   search: string
   alertStatus: AlertStatus
   capabilities: RouterCapabilities | null
+  onViewChange: (view: DeviceView) => void
   onSearch: (value: string) => void
   onEnableAlerts: () => void
   onHistory: (device: Device) => void
@@ -45,9 +49,12 @@ type Props = {
 
 export function DeviceListPanel({
   devices,
+  hiddenLoaded,
+  view,
   search,
   alertStatus,
   capabilities,
+  onViewChange,
   onSearch,
   onEnableAlerts,
   onHistory,
@@ -61,7 +68,6 @@ export function DeviceListPanel({
   const [category, setCategory] = useState('all')
   const [owner, setOwner] = useState('all')
   const [band, setBand] = useState<BandFilter>('all')
-  const [view, setView] = useState<DeviceView>('network')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(10)
   const [sortBy, setSortBy] = useState<DeviceSort>('name')
@@ -110,6 +116,7 @@ export function DeviceListPanel({
     setPage(1)
   }
   const alertText = alertDescription(alertStatus)
+  const emptyText = emptyStateText(view === 'archived' && archivedCount === 0, hiddenLoaded)
 
   return (
     <section className="panel devices-panel">
@@ -139,7 +146,7 @@ export function DeviceListPanel({
         className="device-view-tabs"
         value={view}
         onChange={(value) => {
-          setView((value ?? 'network') as DeviceView)
+          onViewChange((value ?? 'network') as DeviceView)
           setPage(1)
         }}
       >
@@ -168,7 +175,7 @@ export function DeviceListPanel({
               color="gray"
               ml={6}
             >
-              {archivedCount}
+              {hiddenLoaded ? archivedCount : '…'}
             </Badge>
           </Tabs.Tab>
         </Tabs.List>
@@ -353,18 +360,12 @@ export function DeviceListPanel({
             size={34}
             stroke={1.4}
           />
-          <Text fw={700}>
-            {view === 'archived' && archivedCount === 0
-              ? 'No hidden devices'
-              : 'No matching devices'}
-          </Text>
+          <Text fw={700}>{emptyText.title}</Text>
           <Text
             size="sm"
             c="dimmed"
           >
-            {view === 'archived' && archivedCount === 0
-              ? 'Devices you hide will appear here.'
-              : 'Try clearing one or more filters.'}
+            {emptyText.help}
           </Text>
         </div>
       )}
@@ -400,6 +401,13 @@ export function DeviceListPanel({
       <p className="alert-help">{alertText}</p>
     </section>
   )
+}
+
+function emptyStateText(noHiddenDevices: boolean, hiddenLoaded: boolean) {
+  if (!noHiddenDevices)
+    return { title: 'No matching devices', help: 'Try clearing one or more filters.' }
+  if (!hiddenLoaded) return { title: 'Loading hidden devices…', help: '' }
+  return { title: 'No hidden devices', help: 'Devices you hide will appear here.' }
 }
 
 function deviceStatus(device: Device) {
@@ -465,12 +473,12 @@ function alertButtonLabel(status: AlertStatus) {
 function alertDescription(status: AlertStatus) {
   switch (status) {
     case 'granted':
-      return 'Browser alerts are active while this dashboard is open. You’ll be notified when polling detects a device it has not seen before.'
+      return 'Browser alerts are active while this dashboard is open. You’ll be notified of new devices and other alerts.'
     case 'denied':
       return 'Notifications are blocked for this site. Allow them in your browser’s site settings, then reload the page.'
     case 'unsupported':
       return 'This browser does not support desktop notifications.'
     default:
-      return 'Enable alerts to receive a browser notification when a new device is detected.'
+      return 'Enable alerts to receive a browser notification for new devices and other alerts.'
   }
 }

@@ -1,3 +1,4 @@
+-- +goose Up
 CREATE TABLE IF NOT EXISTS router_scan_requests (
     id BIGSERIAL PRIMARY KEY,
     source TEXT NOT NULL,

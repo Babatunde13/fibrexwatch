@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/local/mtn-fibrex/api/internal/alerts"
 	"github.com/local/mtn-fibrex/api/internal/collector"
 	"github.com/local/mtn-fibrex/api/internal/config"
 	"github.com/local/mtn-fibrex/api/internal/networkquality"
@@ -36,6 +37,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer db.Close()
+	db.SetCollectionInterval(cfg.CollectionInterval)
 	lockConnection, err := db.Acquire(ctx)
 	if err != nil {
 		logger.Error("acquire worker lock connection", "error", err)
@@ -43,20 +45,34 @@ func main() {
 	}
 	defer lockConnection.Release()
 	var locked bool
-	if err := lockConnection.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext('fibrex-ingestion-worker'))`).Scan(&locked); err != nil {
+	// One lock per source: workers for different sources may share a database, but a
+	// second worker for the same source is refused.
+	lockKey := workerLockKey(cfg.RouterAdapter)
+	if err := lockConnection.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&locked); err != nil {
 		logger.Error("acquire worker lock", "error", err)
 		os.Exit(1)
 	}
 	if !locked {
-		logger.Error("another ingestion worker is already running")
+		logger.Error("another ingestion worker is already running for this source", "source", cfg.RouterAdapter)
 		os.Exit(1)
 	}
-	if err := db.PruneRawData(ctx, time.Now().AddDate(0, 0, -cfg.RawRetentionDays)); err != nil {
-		logger.Error("prune retained raw readings", "error", err)
+	if err := pruneRetainedData(ctx, logger, db, cfg.RawRetentionDays, cfg.ReportRetentionDays); err != nil {
+		logger.Error("prune retained data", "error", err)
 		os.Exit(1)
+	}
+	// Start the daily pass and the alert engine before connecting, so retention keeps running
+	// and an alert is raised while the worker waits for an unreachable router.
+	alertEngine := newAlertEngine(logger, db, cfg)
+	if !*once {
+		go alertEngine.Run(ctx, alerts.EvaluationInterval)
+		go runRetention(ctx, logger, db, cfg.RawRetentionDays, cfg.ReportRetentionDays)
 	}
 
-	adapter, source, err := configuredAdapter(ctx, logger, cfg)
+	adapter, source, err := configuredAdapter(ctx, logger, cfg, db, !*once)
+	if err != nil && ctx.Err() != nil {
+		logger.Info("ingestion worker stopped while waiting for the router")
+		return
+	}
 	if err != nil {
 		logger.Error("configure ingestion worker", "error", err)
 		os.Exit(1)
@@ -64,17 +80,38 @@ func main() {
 	logger.Info("ingestion worker started", "adapter", source, "interval", cfg.CollectionInterval)
 	ingestor := collector.New(logger, db, adapter, source, cfg.CollectionInterval, cfg.Timezone)
 	if *once {
-		recordNetworkQuality(ctx, logger, db, networkquality.New(gatewayTarget(cfg.RouterAddress)), source)
-		if err := ingestor.RunOnce(ctx); err != nil {
+		if err := recordRouterCapabilities(ctx, logger, db, adapter, source); err != nil {
+			logger.Error("store router capabilities", "source", source, "error", err)
+		}
+		recordNetworkQuality(ctx, logger, db, networkquality.New(gatewayTarget(cfg.RouterAddress), cfg.NetworkQualityTargets, cfg.NetworkQualityDNSServer), source)
+		err := ingestor.RunOnce(ctx)
+		if alertErr := alertEngine.RunOnce(ctx); alertErr != nil {
+			logger.Error("evaluate alerts", "error", alertErr)
+		}
+		if err != nil {
 			logger.Error("one-shot ingestion failed", "error", err)
 			os.Exit(1)
 		}
 		logger.Info("one-shot ingestion completed")
 		return
 	}
-	go runNetworkQuality(ctx, logger, db, networkquality.New(gatewayTarget(cfg.RouterAddress)), source, cfg.NetworkQualityInterval)
+	go runCapabilityRefresh(ctx, logger, db, adapter, source, capabilityRefreshInterval)
+	go runNetworkQuality(ctx, logger, db, networkquality.New(gatewayTarget(cfg.RouterAddress), cfg.NetworkQualityTargets, cfg.NetworkQualityDNSServer), source, cfg.NetworkQualityInterval)
 	ingestor.Run(ctx)
 	logger.Info("ingestion worker stopped")
+}
+
+func newAlertEngine(logger *slog.Logger, db *store.Store, cfg config.Config) *alerts.Engine {
+	options := alerts.Options{
+		Source:             cfg.RouterAdapter,
+		CollectionInterval: cfg.CollectionInterval,
+		QualityInterval:    cfg.NetworkQualityInterval,
+		Timezone:           cfg.Timezone,
+	}
+	if cfg.AlertWebhookURL != "" {
+		options.Notifier = alerts.NewWebhook(cfg.AlertWebhookURL)
+	}
+	return alerts.NewEngine(logger, db, options)
 }
 
 func runNetworkQuality(ctx context.Context, logger *slog.Logger, repository *store.Store, prober *networkquality.Prober, source string, interval time.Duration) {
@@ -91,25 +128,28 @@ func runNetworkQuality(ctx context.Context, logger *slog.Logger, repository *sto
 	}
 }
 
+// networkQualityHistoryLimit is how many stored checks are replayed to rebuild the
+// alert state; it covers a day at the default five-minute interval.
+const networkQualityHistoryLimit = 288
+
 func recordNetworkQuality(ctx context.Context, logger *slog.Logger, repository *store.Store, prober *networkquality.Prober, source string) {
+	// Without the history the reading could confirm a change that would never be reported, so
+	// the check is skipped; the next one picks up from the stored readings.
+	history, err := repository.RecentNetworkQuality(ctx, source, networkQualityHistoryLimit)
+	if err != nil {
+		logger.Error("load network quality history", "error", err)
+		return
+	}
 	probeContext, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	previous, err := repository.LatestNetworkQuality(ctx, source)
-	if err != nil {
-		logger.Error("load previous network quality", "error", err)
-	}
 	reading := prober.Probe(probeContext)
-	if err := repository.RecordNetworkQuality(ctx, source, reading); err != nil {
+	if ctx.Err() != nil {
+		// Shutting down: the cancelled probes look like an outage.
+		return
+	}
+	events := networkquality.NewTracker(history).Observe(reading)
+	if err := repository.RecordNetworkQuality(ctx, source, reading, events); err != nil {
 		logger.Error("store network quality", "error", err)
-		return
-	}
-	if err != nil {
-		return
-	}
-	for _, event := range networkquality.Evaluate(previous, reading) {
-		if err := repository.RecordCollectorEvent(ctx, event.Type, event.Message); err != nil {
-			logger.Error("store network quality event", "eventType", event.Type, "error", err)
-		}
 	}
 }
 
@@ -129,7 +169,10 @@ func gatewayTarget(address string) string {
 	return net.JoinHostPort(parsed.Hostname(), port)
 }
 
-func configuredAdapter(ctx context.Context, logger *slog.Logger, cfg config.Config) (router.Adapter, string, error) {
+// configuredAdapter builds the configured router adapter. With waitForRouter
+// set, a Huawei ONT that is unreachable or rejects the login is waited for
+// instead of failing startup; one-shot runs fail on the first error.
+func configuredAdapter(ctx context.Context, logger *slog.Logger, cfg config.Config, db *store.Store, waitForRouter bool) (router.Adapter, string, error) {
 	switch cfg.RouterAdapter {
 	case "simulated":
 		return router.NewSimulatedAdapter(), "simulated", nil
@@ -144,12 +187,11 @@ func configuredAdapter(ctx context.Context, logger *slog.Logger, cfg config.Conf
 		if !adapter.HasCredentials() {
 			return nil, "", router.ErrCredentialsRequired
 		}
-		identity, err := adapter.Identity(ctx)
-		if err != nil {
-			return nil, "", err
+		var waitStatus *routerWaitStatus
+		if waitForRouter {
+			waitStatus = newRouterWaitStatus(ctx, logger, db, "huawei-web")
 		}
-		logger.Info("Huawei router discovered", "manufacturer", identity.Manufacturer, "model", identity.Model)
-		if err := adapter.Authenticate(ctx); err != nil {
+		if err := connectHuawei(ctx, logger, adapter, waitStatus, waitForRouter); err != nil {
 			return nil, "", err
 		}
 		logger.Info("Huawei router session authenticated")

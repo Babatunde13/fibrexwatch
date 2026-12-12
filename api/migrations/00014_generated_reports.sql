@@ -1,3 +1,4 @@
+-- +goose Up
 CREATE TABLE IF NOT EXISTS generated_reports (
     id BIGSERIAL PRIMARY KEY,
     source TEXT NOT NULL,

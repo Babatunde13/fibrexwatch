@@ -38,6 +38,11 @@ type CollectorEvent struct {
 	OccurredAt time.Time `json:"occurredAt"`
 	EventType  string    `json:"eventType"`
 	Message    string    `json:"message"`
+	// MaintenanceWindowID is the maintenance window active when the event was recorded.
+	MaintenanceWindowID *int64 `json:"maintenanceWindowId"`
+	// Suppressed is true when the event happened during maintenance and should not be
+	// treated as critical or delivered as an alert.
+	Suppressed bool `json:"suppressed"`
 }
 type MaintenanceWindow struct {
 	ID              int64      `json:"id"`
@@ -99,6 +104,7 @@ type DeviceHistoryDay struct {
 	OnlineSamples  int64     `json:"onlineSamples"`
 	TotalSamples   int64     `json:"totalSamples"`
 	OnlineSessions int64     `json:"onlineSessions"`
+	OnlineSeconds  int64     `json:"estimatedOnlineSeconds"`
 }
 type DevicePresenceEvent struct {
 	OccurredAt time.Time `json:"occurredAt"`

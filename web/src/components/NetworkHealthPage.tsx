@@ -3,6 +3,7 @@ import { Alert, Badge, Loader } from '@mantine/core'
 import { IconAlertTriangle, IconWorld, IconWifi } from '@tabler/icons-react'
 import { getNetworkQuality } from '../api'
 import type { CollectorEvent, NetworkQualityHistory, SystemStatus } from '../types'
+import { relativeTime } from '../utils/dates'
 import { MaintenancePanel } from './MaintenancePanel'
 
 export function NetworkHealthPage({
@@ -94,7 +95,11 @@ export function NetworkHealthPage({
           <div>
             <p className="panel-label">Connection checks</p>
             <h2>Network quality</h2>
-            <p>Bounded TCP and DNS probes distinguish router, internet, and resolver failures.</p>
+            <p>
+              Times are TCP connects and direct DNS queries made from the collector host, not ping
+              latency or packet loss. They include the collector&apos;s own link, so use a wired
+              collector to keep Wi-Fi problems out of these results.
+            </p>
           </div>
           {qualitySummary && (
             <Badge
@@ -140,22 +145,22 @@ export function NetworkHealthPage({
             )}
             <div className="quality-metrics">
               <QualityMetric
-                label="Gateway"
+                label="Router web response (TCP connect)"
                 reachable={qualitySummary.latest.gatewayReachable}
                 latency={qualitySummary.latest.gatewayLatencyMs}
-                detail={`${qualitySummary.latest.gatewayLossPercent}% sample loss`}
+                detail={`${qualitySummary.latest.gatewayLossPercent}% connection failure rate`}
               />
               <QualityMetric
-                label="Internet"
+                label="Internet TCP connect time"
                 reachable={qualitySummary.latest.internetReachable}
                 latency={qualitySummary.latest.internetLatencyMs}
-                detail={`${qualitySummary.latest.internetLossPercent}% sample loss`}
+                detail={`${qualitySummary.latest.internetLossPercent}% connection failure rate`}
               />
               <QualityMetric
-                label="DNS"
+                label="DNS response time"
                 reachable={qualitySummary.latest.dnsReachable}
                 latency={qualitySummary.latest.dnsLatencyMs}
-                detail="System resolver"
+                detail="Direct query, uncached name"
               />
             </div>
             <div className="quality-history-wrap">
@@ -164,9 +169,9 @@ export function NetworkHealthPage({
                 <thead>
                   <tr>
                     <th>Checked</th>
-                    <th>Gateway</th>
-                    <th>Internet</th>
-                    <th>DNS</th>
+                    <th>Router web response</th>
+                    <th>Internet connect</th>
+                    <th>DNS response</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -195,7 +200,7 @@ export function NetworkHealthPage({
           </div>
           <Badge
             variant="light"
-            color={events.length ? 'orange' : 'teal'}
+            color={events.some((event) => !event.suppressed) ? 'orange' : 'teal'}
           >
             {events.length ? `${events.length} recent` : 'All clear'}
           </Badge>
@@ -204,10 +209,11 @@ export function NetworkHealthPage({
           <ol className="event-timeline">
             {events.map((event) => (
               <li key={event.id}>
-                <span className={`event-marker ${eventTone(event.eventType)}`} />
+                <span className={`event-marker ${eventTone(event)}`} />
                 <div>
                   <strong>{eventLabel(event.eventType)}</strong>
                   <p>{event.message || 'The collector recorded this operational event.'}</p>
+                  {event.suppressed && <small>During maintenance</small>}
                 </div>
                 <time dateTime={event.occurredAt}>
                   {new Date(event.occurredAt).toLocaleString()}
@@ -241,8 +247,8 @@ function QualityMetric({
   return (
     <article>
       <span>{label}</span>
-      <strong>{reachable && latency !== null ? `${latency} ms` : 'Unavailable'}</strong>
-      <small>{reachable ? detail : 'Probe failed'}</small>
+      <strong>{reachable ? qualityValue(reachable, latency) : 'Unavailable'}</strong>
+      <small>{qualityDetail(reachable, latency, detail)}</small>
     </article>
   )
 }
@@ -260,15 +266,31 @@ function summarizeQuality(history: NetworkQualityHistory | null) {
 }
 
 function qualityValue(reachable: boolean, latency: number | null) {
-  return reachable && latency !== null ? `${latency} ms` : 'Failed'
+  if (!reachable) return 'Failed'
+  // Reachable without a latency means no target is configured, e.g. no router address.
+  return latency === null ? 'Not measured' : `${latency} ms`
+}
+
+function qualityDetail(reachable: boolean, latency: number | null, detail: string) {
+  if (!reachable) return 'Probe failed'
+  return latency === null ? 'No target configured' : detail
 }
 
 function eventLabel(eventType: string) {
+  // Stored event types keep their original names; show what is actually measured.
+  if (eventType === 'internet_packet_loss') return 'High connection failure rate'
+  if (eventType === 'internet_latency_high') return 'Slow internet connect time'
+  if (eventType === 'gateway_unreachable') return 'Router web server unreachable'
   return eventType.replaceAll('_', ' ').replace(/^./, (character) => character.toUpperCase())
 }
 
-function eventTone(eventType: string) {
+function eventTone({ eventType, suppressed }: CollectorEvent) {
+  if (suppressed) return 'neutral'
   if (eventType.includes('recover')) return 'success'
+  // WAN readings still succeed when only device data fails, so this is not critical.
+  if (eventType === 'device_collection_failed') return 'warning'
+  // Only the configured check resolver failed; the internet targets still answered.
+  if (eventType === 'dns_resolution_failed') return 'warning'
   if (
     eventType.includes('fail') ||
     eventType.includes('error') ||
@@ -293,12 +315,4 @@ function formatDuration(milliseconds: number) {
   if (days) return `${days}d ${hours}h`
   if (hours) return `${hours}h ${minutes}m`
   return `${minutes}m`
-}
-
-function relativeTime(value: Date, now: number) {
-  const seconds = Math.max(0, Math.round((now - value.getTime()) / 1000))
-  if (seconds < 10) return 'just now'
-  if (seconds < 60) return `${seconds}s ago`
-  const minutes = Math.floor(seconds / 60)
-  return `${minutes}m ago`
 }

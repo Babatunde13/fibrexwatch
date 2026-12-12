@@ -20,24 +20,76 @@ func (s *Store) GetReportSchedule(ctx context.Context) (ReportSchedule, error) {
 	return schedule, nil
 }
 
+// reportRefreshGrace is how long after a period closes its report may still be regenerated
+// when it was built before the period's data was complete. After that the report is final.
+const reportRefreshGrace = 24 * time.Hour
+
+// reportPeriod returns the latest closed period for the schedule at now: its first day and its
+// close, the midnight that ends it (exclusive). Only this period is ever generated, so reports
+// for older periods, including ones pruned by retention, are never recreated.
+func reportPeriod(schedule ReportSchedule, now time.Time) (start, closeAt time.Time) {
+	closeAt = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if schedule.Frequency == "weekly" {
+		daysSinceClose := (int(now.Weekday()) - schedule.Weekday + 7) % 7
+		closeAt = closeAt.AddDate(0, 0, -daysSinceClose)
+		return closeAt.AddDate(0, 0, -7), closeAt
+	}
+	closeAt = time.Date(now.Year(), now.Month(), schedule.MonthDay, 0, 0, 0, 0, now.Location())
+	if now.Before(closeAt) {
+		closeAt = closeAt.AddDate(0, -1, 0)
+	}
+	return closeAt.AddDate(0, -1, 0), closeAt
+}
+
+// reportDue reports whether the period's report should be (re)generated now.
+//
+// generatedAt is when the stored report was built (nil if none) and closeReadingAt is the
+// first successful reading at or after the close (nil if none). Ingestion only appends
+// intervals up to the newest reading, so once that reading exists the period's data is
+// complete. A report built before it saw partial data and is rebuilt while the grace window
+// is open; otherwise an existing report is left alone.
+func reportDue(generatedAt, closeReadingAt *time.Time, closeAt, now time.Time) bool {
+	if closeReadingAt == nil {
+		return false
+	}
+	if generatedAt == nil {
+		return true
+	}
+	return withinReportGrace(closeAt, now) && generatedAt.Before(*closeReadingAt)
+}
+
+// withinReportGrace reports whether a report for the period closing at closeAt may still be
+// regenerated at now.
+func withinReportGrace(closeAt, now time.Time) bool {
+	return now.Before(closeAt.Add(reportRefreshGrace))
+}
+
+// GenerateScheduledReport builds the report for the latest closed period once the period's
+// data is complete, and rebuilds it within the grace window if it was built too early. It
+// returns nil when nothing was due. The collector calls it every minute, so the common path
+// is two indexed lookups and no aggregation.
 func (s *Store) GenerateScheduledReport(ctx context.Context, source, timezone string, now time.Time) (*GeneratedReport, error) {
 	schedule, err := s.GetReportSchedule(ctx)
 	if err != nil || schedule.Frequency == "off" {
 		return nil, err
 	}
-	closeAt := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	if schedule.Frequency == "weekly" {
-		daysSinceClose := (int(now.Weekday()) - schedule.Weekday + 7) % 7
-		closeAt = closeAt.AddDate(0, 0, -daysSinceClose)
-	} else {
-		closeAt = time.Date(now.Year(), now.Month(), schedule.MonthDay, 0, 0, 0, 0, now.Location())
-		if now.Before(closeAt) {
-			closeAt = closeAt.AddDate(0, -1, 0)
-		}
+	start, closeAt := reportPeriod(schedule, now)
+	periodEnd := closeAt.AddDate(0, 0, -1)
+	var generatedAt, closeReadingAt *time.Time
+	err = s.db.QueryRow(ctx, `
+		select
+			(select generated_at from generated_reports
+			where source=$1 and frequency=$2 and period_start=$3 and period_end=$4),
+			(select recorded_at from router_readings
+			where source=$1 and collection_status='ok' and recorded_at>=$5
+			order by recorded_at limit 1)`,
+		source, schedule.Frequency, start, periodEnd, closeAt,
+	).Scan(&generatedAt, &closeReadingAt)
+	if err != nil {
+		return nil, fmt.Errorf("check generated report: %w", err)
 	}
-	start := closeAt.AddDate(0, 0, -7)
-	if schedule.Frequency == "monthly" {
-		start = closeAt.AddDate(0, -1, 0)
+	if !reportDue(generatedAt, closeReadingAt, closeAt, now) {
+		return nil, nil
 	}
 	history, err := s.DailyUsageHistory(ctx, source, timezone, start, closeAt)
 	if err != nil {
@@ -62,11 +114,20 @@ func (s *Store) GenerateScheduledReport(ctx context.Context, source, timezone st
 	var report GeneratedReport
 	err = s.db.QueryRow(ctx, `
 		insert into generated_reports
-			(source,frequency,period_start,period_end,download_bytes,upload_bytes,reading_count,report_data)
-		values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)
-		on conflict (source,frequency,period_start,period_end) do nothing
+			(source,frequency,period_start,period_end,download_bytes,upload_bytes,reading_count,
+				report_data,generated_at)
+		values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)
+		on conflict (source,frequency,period_start,period_end) do update
+		set download_bytes=excluded.download_bytes,
+			upload_bytes=excluded.upload_bytes,
+			reading_count=excluded.reading_count,
+			report_data=excluded.report_data,
+			generated_at=excluded.generated_at
+		where generated_reports.generated_at<excluded.generated_at
+			and excluded.generated_at<$10
 		returning id,source,frequency,period_start,period_end,download_bytes,upload_bytes,reading_count,generated_at`,
-		source, schedule.Frequency, start, closeAt.AddDate(0, 0, -1), download, upload, readings, string(encoded),
+		source, schedule.Frequency, start, periodEnd, download, upload, readings, string(encoded),
+		now, closeAt.Add(reportRefreshGrace),
 	).Scan(
 		&report.ID, &report.Source, &report.Frequency, &report.PeriodStart, &report.PeriodEnd,
 		&report.DownloadBytes, &report.UploadBytes, &report.ReadingCount, &report.GeneratedAt,

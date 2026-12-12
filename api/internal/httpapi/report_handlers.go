@@ -21,7 +21,7 @@ func (a *api) generatedReports(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = parsed
 	}
-	reports, err := a.store.ListGeneratedReports(r.Context(), a.cfg.RouterAdapter, limit)
+	reports, err := a.store.ListGeneratedReports(r.Context(), a.dataSource(r.Context()), limit)
 	if err != nil {
 		a.logger.Error("list generated reports", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "list generated reports"})
@@ -40,7 +40,7 @@ func (a *api) generatedReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid report id"})
 		return
 	}
-	report, err := a.store.GetGeneratedReport(r.Context(), a.cfg.RouterAdapter, id)
+	report, err := a.store.GetGeneratedReport(r.Context(), a.dataSource(r.Context()), id)
 	if err != nil {
 		a.logger.Error("get generated report", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "get generated report"})

@@ -1,3 +1,4 @@
+-- +goose Up
 CREATE TABLE IF NOT EXISTS notification_preferences (
     username TEXT PRIMARY KEY REFERENCES app_users(username) ON DELETE CASCADE,
     collector_enabled BOOLEAN NOT NULL DEFAULT TRUE,

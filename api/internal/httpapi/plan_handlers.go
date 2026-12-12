@@ -49,6 +49,7 @@ func (a *api) saveDataPlan(w http.ResponseWriter, r *http.Request) {
 func (a *api) planUsage(w http.ResponseWriter, r *http.Request) {
 	plan, err := a.store.GetDataPlan(r.Context())
 	if err != nil {
+		a.logger.Error("get data plan usage", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "get data plan usage"})
 		return
 	}
@@ -58,8 +59,9 @@ func (a *api) planUsage(w http.ResponseWriter, r *http.Request) {
 		start = start.AddDate(0, -1, 0)
 	}
 	end := start.AddDate(0, 1, 0)
-	summary, err := a.store.SummarizeUsage(r.Context(), a.cfg.RouterAdapter, start, end)
+	summary, err := a.store.SummarizeUsage(r.Context(), a.dataSource(r.Context()), start, end)
 	if err != nil {
+		a.logger.Error("summarize data plan usage", "error", err)
 		writeJSON(w, 500, map[string]string{"error": "summarize data plan usage"})
 		return
 	}

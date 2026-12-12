@@ -16,6 +16,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// writeTimeout bounds how long a handler may take before its response is lost.
+const writeTimeout = 15 * time.Second
+
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	cfg, err := config.Load()
@@ -33,12 +36,13 @@ func main() {
 		os.Exit(1)
 	}
 	defer db.Close()
-	redisOptions, err := redis.ParseURL(cfg.RedisURL)
+	db.SetCollectionInterval(cfg.CollectionInterval)
+	options, err := redisOptions(cfg.RedisURL)
 	if err != nil {
 		logger.Error("parse Redis URL", "error", err)
 		os.Exit(1)
 	}
-	redisClient := redis.NewClient(redisOptions)
+	redisClient := redis.NewClient(options)
 	defer redisClient.Close()
 	if err := redisClient.Ping(ctx).Err(); err != nil {
 		logger.Error("connect to Redis", "error", err)
@@ -50,7 +54,7 @@ func main() {
 		Handler:           httpapi.New(logger, db, redisClient, cfg),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -68,4 +72,18 @@ func main() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("shutdown API", "error", err)
 	}
+}
+
+// redisOptions parses url and bounds how long a command may wait for an unreachable Redis. The
+// go-redis defaults retry for over a minute, so requests would hang past writeTimeout and the
+// client would never see the 503.
+func redisOptions(url string) (*redis.Options, error) {
+	options, err := redis.ParseURL(url)
+	if err != nil {
+		return nil, err
+	}
+	options.DialTimeout = 2 * time.Second
+	options.DialerRetries = 1
+	options.MaxRetries = 1
+	return options, nil
 }
