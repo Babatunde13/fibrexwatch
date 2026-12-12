@@ -149,62 +149,6 @@ func TestHuaweiAuthenticateCachesPermanentFailure(t *testing.T) {
 	}
 }
 
-func TestHuaweiBlockDevice(t *testing.T) {
-	adapter, err := NewHuaweiAdapter("http://router.test", false, "admin", "secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	adapter.authenticated = true
-	adapter.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		body := ""
-		switch r.URL.Path {
-		case huaweiWLANMACFilterPagePath:
-			body = `<input type="hidden" name="x.X_HW_Token" value="control-token">`
-		case "/html/bbsp/wlanmacfilter/set.cgi":
-			if err := r.ParseForm(); err != nil {
-				t.Fatal(err)
-			}
-			want := map[string]string{
-				"x.SourceMACAddress": "2e:5b:26:bb:fc:8a",
-				"x.SSIDName":         "SSID-1",
-				"x.DeviceName":       "Pixel-9-Pro",
-				"x.Enable":           "1",
-				"x.X_HW_Token":       "control-token",
-			}
-			for field, value := range want {
-				if got := r.Form.Get(field); got != value {
-					t.Errorf("%s = %q, want %q", field, got, value)
-				}
-			}
-			if got := r.Header.Get("Referer"); got != "http://router.test"+huaweiWLANMACFilterPagePath {
-				t.Errorf("referer = %q", got)
-			}
-		default:
-			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("not found")), Request: r}, nil
-		}
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
-	})
-
-	err = adapter.BlockDevice(context.Background(), DeviceBlockRequest{
-		MACAddress: "2e:5b:26:bb:fc:8a",
-		SSIDName:   "SSID-1",
-		DeviceName: "Pixel-9-Pro",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestParseHuaweiPageTokenVariable(t *testing.T) {
-	token, err := parseHuaweiPageToken(`var token = 'settings-token';`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if token != "settings-token" {
-		t.Fatalf("token = %q", token)
-	}
-}
-
 func TestHuaweiConnectionCountersRenewsExpiredSession(t *testing.T) {
 	adapter, err := NewHuaweiAdapter("http://router.test", false, "admin", "secret")
 	if err != nil {

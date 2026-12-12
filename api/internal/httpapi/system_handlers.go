@@ -10,7 +10,7 @@ import (
 
 func (a *api) routerCapabilities(w http.ResponseWriter, _ *http.Request) {
 	connected := a.cfg.RouterAdapter == "huawei-web"
-	writeJSON(w, 200, map[string]any{"adapter": a.cfg.RouterAdapter, "connectionCounters": connected || a.cfg.RouterAdapter == "simulated", "connectedDevices": connected, "deviceBlocking": connected, "perDeviceCounters": false, "perDeviceUsageReason": "The Huawei HG8145X7-10 interface exposes client presence and instantaneous traffic rates, but no persistent per-client byte counters. Accurate per-device totals require a supported gateway such as OpenWrt, OPNsense, or pfSense."})
+	writeJSON(w, 200, map[string]any{"adapter": a.cfg.RouterAdapter, "connectionCounters": connected || a.cfg.RouterAdapter == "simulated", "connectedDevices": connected, "deviceBlocking": connected && a.cfg.RouterWritesEnabled, "perDeviceCounters": false, "perDeviceUsageReason": "The Huawei HG8145X7-10 interface exposes client presence and instantaneous traffic rates, but no persistent per-client byte counters. Accurate per-device totals require a supported gateway such as OpenWrt, OPNsense, or pfSense."})
 }
 func (a *api) status(w http.ResponseWriter, r *http.Request) {
 	configured := a.cfg.RouterAdapter != "none"

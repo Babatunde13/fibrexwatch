@@ -336,6 +336,13 @@ func (s *Store) RecordDevices(ctx context.Context, devices []router.Device, reco
 	}
 	for _, device := range devices {
 		var id int64
+		// The ONT also lists devices it remembers but that are offline. Only an
+		// online device refreshes last_seen_at or comes back from the archive, so
+		// "last seen" stays at the last time it was really connected and a user
+		// can archive a device the ONT still remembers. last_seen_at is NOT NULL,
+		// so a device first discovered while offline starts at recordedAt (equal
+		// to first_seen_at, i.e. when we first learned of it); the adapter's
+		// LastSeen is the poll time too, so it would carry no extra information.
 		err := tx.QueryRow(ctx, `
 			insert into devices (
 				mac_address,hostname,current_ssid,connection_type,first_seen_at,last_seen_at
@@ -344,18 +351,32 @@ func (s *Store) RecordDevices(ctx context.Context, devices []router.Device, reco
 				hostname=coalesce(nullif(excluded.hostname,''),devices.hostname),
 				current_ssid=coalesce(nullif(excluded.current_ssid,''),devices.current_ssid),
 				connection_type=coalesce(nullif(excluded.connection_type,''),devices.connection_type),
-				last_seen_at=excluded.last_seen_at,
-				archived_at=null
-			returning id`, device.MACAddress, device.Hostname, device.SSIDName, device.ConnectionType, recordedAt).Scan(&id)
+				last_seen_at=case
+					when $6::boolean then greatest(devices.last_seen_at,excluded.last_seen_at)
+					else devices.last_seen_at
+				end,
+				archived_at=case when $6::boolean then null else devices.archived_at end
+			returning id`, device.MACAddress, device.Hostname, device.SSIDName,
+			device.ConnectionType, recordedAt, device.Online).Scan(&id)
 		if err != nil {
 			return fmt.Errorf("upsert device: %w", err)
 		}
 		if device.IPAddress != "" {
+			// An offline device's IP may be a stale lease, so it neither refreshes
+			// an address's last_seen_at nor adds a new address that would outrank
+			// the device's current one. It is kept only when the device has no
+			// address recorded yet.
 			if _, err = tx.Exec(ctx, `
 				insert into device_addresses (device_id,ip_address,first_seen_at,last_seen_at)
-				values ($1,$2,$3,$3)
+				select $1,$2,$3,$3
+				where $4::boolean
+					or not exists (select 1 from device_addresses where device_id=$1)
 				on conflict (device_id,ip_address)
-				do update set last_seen_at=excluded.last_seen_at`, id, device.IPAddress, recordedAt); err != nil {
+				do update set last_seen_at=case
+					when $4::boolean
+						then greatest(device_addresses.last_seen_at,excluded.last_seen_at)
+					else device_addresses.last_seen_at
+				end`, id, device.IPAddress, recordedAt, device.Online); err != nil {
 				return fmt.Errorf("upsert device address: %w", err)
 			}
 		}
