@@ -1,0 +1,297 @@
+package router
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+// Synthetic WAN domains shaped like the TR-098 paths the ONT reports. The
+// Huawei pages escape "." as \x2e, which the TR-069 record uses to cover it.
+const (
+	testTR069WAN    = `InternetGatewayDevice\x2eWANDevice\x2e1\x2eWANConnectionDevice\x2e1\x2eWANIPConnection\x2e1`
+	testInternetWAN = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1"
+	testVoIPWAN     = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.3.WANIPConnection.1"
+)
+
+// testWANList is a wan_list_info.asp style document: one record per WAN with
+// the connection name and X_HW_SERVICELIST among other string fields.
+const testWANList = `
+	function WanIP(domain, Enable, Name, X_HW_SERVICELIST, ConnectionType) {}
+	var WanIp = new Array(
+		new WanIP("` + testTR069WAN + `", "1", "1_TR069_R_VID_2002", "TR069", "IP_Routed"),
+		new WanIP("` + testVoIPWAN + `", "1", "3_VOIP_R_VID_30", "VOIP", "IP_Routed"),
+		null);
+	var WanPpp = new Array(
+		new WanPPP("` + testInternetWAN + `", "1", "2_INTERNET_R_VID_10", "INTERNET", "IP_Routed"),
+		null);
+`
+
+func TestSelectHuaweiInternetWANsDeduplicatesDomains(t *testing.T) {
+	// The same WAN reported by the IP and PPP statistics pages, plus the
+	// WaninfoStats view of it on waninfo.asp.
+	document := strings.Join([]string{
+		`new WanEthStats("` + testInternetWAN + `", "5000", "50", "1000", "10")`,
+		`new WanEthStats("` + testInternetWAN + `.", "5000", "50", "1000", "10")`,
+		`new WaninfoStats("` + testInternetWAN + `", "1000", "5000", "10", "50")`,
+	}, "\n")
+
+	selection, err := selectHuaweiInternetWANs(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selection.Counters) != 1 || selection.ByServiceType {
+		t.Fatalf("selection = %#v, want one untyped WAN", selection)
+	}
+	download, upload, err := sumHuaweiWANCounters(selection.Counters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if download != 5000 || upload != 1000 {
+		t.Fatalf("download=%d upload=%d, want 5000 and 1000", download, upload)
+	}
+}
+
+func TestSelectHuaweiInternetWANsKeepsFirstRecordForDomain(t *testing.T) {
+	document := `
+		new WanEthStats("wan.1", "100", "1", "10", "1")
+		new WanEthStats("wan.1", "900", "9", "90", "9")`
+
+	download, upload, err := parseHuaweiWANStats(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if download != 100 || upload != 10 {
+		t.Fatalf("download=%d upload=%d, want the first record", download, upload)
+	}
+}
+
+func TestSelectHuaweiInternetWANsExcludesManagementAndVoIP(t *testing.T) {
+	document := testWANList + `
+		new WanEthStats("` + testTR069WAN + `", "700", "7", "300", "3")
+		new WanEthStats("` + testInternetWAN + `", "5000", "50", "1000", "10")
+		new WanEthStats("` + testVoIPWAN + `", "200", "2", "100", "1")`
+
+	selection, err := selectHuaweiInternetWANs(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !selection.ByServiceType || len(selection.Counters) != 1 ||
+		selection.Counters[0].Domain != testInternetWAN {
+		t.Fatalf("selection = %#v, want only the INTERNET WAN", selection)
+	}
+}
+
+func TestSelectHuaweiInternetWANsIncludesCombinedServiceList(t *testing.T) {
+	document := `
+		new WanPPP("wan.1", "1", "1_TR069_INTERNET_R_VID_10", "TR069_INTERNET")
+		new WanIP("wan.2", "1", "2_VOIP_R_VID_30", "VOIP")
+		new WanEthStats("wan.1", "5000", "50", "1000", "10")
+		new WanEthStats("wan.2", "200", "2", "100", "1")`
+
+	download, upload, err := parseHuaweiWANStats(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if download != 5000 || upload != 1000 {
+		t.Fatalf("download=%d upload=%d, want only the TR069_INTERNET WAN", download, upload)
+	}
+}
+
+func TestSelectHuaweiInternetWANsUsesConnectionNameWithoutServiceList(t *testing.T) {
+	document := `
+		new WanIP("wan.1", "1", "1_TR069_R_VID_2002")
+		new WanPPP("wan.2", "1", "2_INTERNET_R_VID_10")
+		new WaninfoStats("wan.1", "300", "700", "3", "7")
+		new WaninfoStats("wan.2", "1000", "5000", "10", "50")`
+
+	download, upload, err := parseHuaweiWANStats(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if download != 5000 || upload != 1000 {
+		t.Fatalf("download=%d upload=%d, want only the INTERNET WAN", download, upload)
+	}
+}
+
+func TestSelectHuaweiInternetWANsRejectsTR069Only(t *testing.T) {
+	document := `
+		new WanIP("wan.1", "1", "1_TR069_R_VID_2002", "TR069")
+		new WanEthStats("wan.1", "700", "7", "300", "3")`
+
+	if _, err := selectHuaweiInternetWANs(document); err == nil {
+		t.Fatal("expected an error when only a TR-069 WAN has counters")
+	}
+}
+
+func TestParseHuaweiWANCounterRecordsRejectsMalformedRecords(t *testing.T) {
+	tests := map[string]string{
+		"non-numeric counter": `new WanEthStats("wan.2", "not-a-number", "20", "750", "8")`,
+		"too few fields":      `new WaninfoStats("wan.2", "750")`,
+		"empty domain":        `new WanEthStats("", "3000", "20", "750", "8")`,
+	}
+	for name, record := range tests {
+		t.Run(name, func(t *testing.T) {
+			document := `new WanEthStats("wan.1", "1000", "10", "250", "4")` + "\n" + record
+			if _, _, err := parseHuaweiWANStats(document); err == nil {
+				t.Fatal("expected a parse error instead of a smaller total")
+			}
+		})
+	}
+}
+
+func TestParseHuaweiWANCounterRecordsIgnoresDeclarations(t *testing.T) {
+	document := `
+		function WanEthStats(domain, BytesReceived, PacketsReceived, BytesSent, PacketsSent) {}
+		new WanEthStats("wan.1", "1000", "10", "250", "4")`
+
+	download, upload, err := parseHuaweiWANStats(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if download != 1000 || upload != 250 {
+		t.Fatalf("download=%d upload=%d", download, upload)
+	}
+}
+
+func TestHuaweiConnectionCountersRejectsMissingWAN(t *testing.T) {
+	adapter, err := NewHuaweiAdapter("http://router.test", false, "admin", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.authenticated = true
+	pppStats := `new WanEthStats("wan.2", "3000", "20", "750", "8")`
+	adapter.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		status := http.StatusOK
+		body := ""
+		switch r.URL.Path {
+		case huaweiWANInfoPath, huaweiWANListInfoPath:
+		case huaweiWANStatsPaths[0]:
+			body = `new WanEthStats("wan.1", "1000", "10", "250", "4")`
+		case huaweiWANStatsPaths[1]:
+			body = pppStats
+		default:
+			status = http.StatusNotFound
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    r,
+		}, nil
+	})
+
+	counters, err := adapter.ConnectionCounters(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counters.DownloadBytes != 4000 || counters.UploadBytes != 1000 {
+		t.Fatalf("unexpected counters: %#v", counters)
+	}
+
+	pppStats = ""
+	if _, err := adapter.ConnectionCounters(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "wan.2") {
+		t.Fatalf("err = %v, want a missing WAN error naming wan.2", err)
+	}
+
+	pppStats = `new WanEthStats("wan.2", "3100", "21", "760", "9")`
+	counters, err = adapter.ConnectionCounters(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counters.DownloadBytes != 4100 || counters.UploadBytes != 1010 {
+		t.Fatalf("unexpected counters after recovery: %#v", counters)
+	}
+}
+
+func TestHuaweiAcceptWANSelectionRejectsLostServiceTypes(t *testing.T) {
+	adapter := &HuaweiAdapter{}
+	typed := huaweiWANSelection{
+		Counters:      []huaweiWANCounter{{Domain: "wan.2", Download: 10, Upload: 5}},
+		ByServiceType: true,
+	}
+	if err := adapter.acceptWANSelection(typed); err != nil {
+		t.Fatal(err)
+	}
+	untyped := huaweiWANSelection{Counters: []huaweiWANCounter{
+		{Domain: "wan.1", Download: 7, Upload: 3},
+		{Domain: "wan.2", Download: 11, Upload: 6},
+	}}
+	if err := adapter.acceptWANSelection(untyped); err == nil {
+		t.Fatal("expected an error when the WAN list loses its service types")
+	}
+}
+
+func TestSelectHuaweiInternetWANsIgnoresMalformedExcludedWAN(t *testing.T) {
+	document := testWANList + `
+		new WanEthStats("` + testTR069WAN + `", "", "", "", "")
+		new WanEthStats("` + testInternetWAN + `", "5000", "50", "1000", "10")
+		new WanEthStats("` + testVoIPWAN + `", "200", "2")`
+
+	download, upload, err := parseHuaweiWANStats(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if download != 5000 || upload != 1000 {
+		t.Fatalf("download=%d upload=%d, want only the INTERNET WAN", download, upload)
+	}
+}
+
+func TestSelectHuaweiInternetWANsRejectsMalformedInternetWAN(t *testing.T) {
+	document := testWANList + `
+		new WanEthStats("` + testTR069WAN + `", "700", "7", "300", "3")
+		new WanEthStats("` + testInternetWAN + `", "", "50", "1000", "10")`
+
+	if _, err := selectHuaweiInternetWANs(document); err == nil {
+		t.Fatal("expected a parse error for the counted INTERNET WAN")
+	}
+}
+
+func TestHuaweiAcceptWANSelectionRejectsSourceChange(t *testing.T) {
+	adapter := &HuaweiAdapter{}
+	eth := huaweiWANSelection{Counters: []huaweiWANCounter{
+		{Domain: "wan.1", Source: "WanEthStats", Download: 10, Upload: 5},
+	}}
+	if err := adapter.acceptWANSelection(eth); err != nil {
+		t.Fatal(err)
+	}
+	info := huaweiWANSelection{Counters: []huaweiWANCounter{
+		{Domain: "wan.1", Source: "WaninfoStats", Download: 12, Upload: 6},
+	}}
+	if err := adapter.acceptWANSelection(info); err == nil ||
+		!strings.Contains(err.Error(), "source changed") {
+		t.Fatalf("err = %v, want a source change error", err)
+	}
+}
+
+func TestHuaweiAcceptWANSelectionRebaselinesAfterRepeatedRejections(t *testing.T) {
+	adapter := &HuaweiAdapter{}
+	both := huaweiWANSelection{Counters: []huaweiWANCounter{
+		{Domain: "wan.1", Source: "WanEthStats"},
+		{Domain: "wan.2", Source: "WanEthStats"},
+	}}
+	if err := adapter.acceptWANSelection(both); err != nil {
+		t.Fatal(err)
+	}
+	onlyFirst := huaweiWANSelection{Counters: both.Counters[:1]}
+	for i := 1; i < huaweiWANRebaselineAfter; i++ {
+		if err := adapter.acceptWANSelection(onlyFirst); err == nil {
+			t.Fatalf("rejection %d: expected a missing WAN error", i)
+		}
+	}
+	if err := adapter.acceptWANSelection(onlyFirst); err != nil {
+		t.Fatalf("expected the selection to be accepted as the new reference: %v", err)
+	}
+	if err := adapter.acceptWANSelection(onlyFirst); err != nil {
+		t.Fatalf("expected the new reference to be kept: %v", err)
+	}
+	if err := adapter.acceptWANSelection(both); err != nil {
+		t.Fatalf("expected an added WAN to be accepted: %v", err)
+	}
+	if err := adapter.acceptWANSelection(onlyFirst); err == nil {
+		t.Fatal("expected the rejection count to restart after a rebaseline")
+	}
+}

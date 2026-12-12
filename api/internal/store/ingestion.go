@@ -47,7 +47,7 @@ func (s *Store) RecordConnectionReading(ctx context.Context, source string, read
 	}
 
 	if !previous.RecordedAt.IsZero() && reading.RecordedAt.After(previous.RecordedAt) {
-		delta := router.CalculateDelta(previous, reading)
+		delta := router.CalculateDelta(previous, reading, router.DefaultMaxBytesPerSecond)
 		_, err = tx.Exec(ctx, `
 			insert into usage_intervals (
 				device_id,started_at,ended_at,download_bytes,

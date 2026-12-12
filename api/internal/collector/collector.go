@@ -2,6 +2,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -148,6 +149,14 @@ func (c *Collector) runDeviceControl(ctx context.Context) {
 	})
 	if err := c.store.CompleteDeviceControl(ctx, request.ID, request.DeviceID, controlErr); err != nil {
 		c.logger.Error("complete device control request", "requestId", request.ID, "error", err)
+		return
+	}
+	if errors.Is(controlErr, router.ErrCapabilityUnsupported) ||
+		errors.Is(controlErr, router.ErrMACFilterNotBlacklist) ||
+		errors.Is(controlErr, router.ErrMACFilterDisabled) ||
+		errors.Is(controlErr, router.ErrMACFilterEntryInUse) {
+		// Refused before writing to the router; the reason is stored on the request.
+		c.logger.Warn("router device block refused", "deviceId", request.DeviceID, "reason", controlErr)
 		return
 	}
 	if controlErr != nil {

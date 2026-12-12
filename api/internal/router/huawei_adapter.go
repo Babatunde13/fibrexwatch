@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,17 +37,12 @@ var localPageName = regexp.MustCompile(`(?i)var\s+pageName\s*=\s*["'](/[^"'?#]*)
 var loginFailureFlag = regexp.MustCompile(`LoginFailedFlag\s*=\s*['"]1['"]`)
 var loginTimes = regexp.MustCompile(`LoginTimes\s*=\s*['"]([1-9][0-9]*)['"]`)
 var loginUsernameField = regexp.MustCompile(`(?i)id\s*=\s*["']txt_Username["']`)
-var huaweiTokenInput = regexp.MustCompile(`(?i)name\s*=\s*["']x\.X_HW_Token["'][^>]*value\s*=\s*["']([^"']+)["']`)
-var huaweiTokenInputReversed = regexp.MustCompile(`(?i)value\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["']x\.X_HW_Token["']`)
-var huaweiTokenVariable = regexp.MustCompile(`(?i)(?:var\s+)?(?:token|hwonttoken)\s*=\s*["']([^"']+)["']`)
 
 const huaweiWANInfoPath = "/html/bbsp/waninfo/waninfo.asp"
 const huaweiWANListInfoPath = "/html/bbsp/common/wan_list_info.asp"
 const huaweiUserDevicePagePath = "/html/bbsp/userdevinfo/userdevinfo1.asp"
 const huaweiUserDeviceInfoPath = "/html/bbsp/userdevinfo/getuserdevinfo.asp"
 const huaweiLANUserDeviceInfoPath = "/html/bbsp/common/GetLanUserDevInfo.asp"
-const huaweiWLANMACFilterPagePath = "/html/bbsp/wlanmacfilter/wlanmacfilter.asp"
-const huaweiWLANMACFilterSetPath = "/html/bbsp/wlanmacfilter/set.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter.1&RequestFile=html/bbsp/wlanmacfilter/wlanmacfilter.asp"
 
 var huaweiWANStatsPaths = []string{
 	"/html/bbsp/common/get_wan_list_ipwanstat.asp",
@@ -69,7 +66,22 @@ type HuaweiAdapter struct {
 	authErr       error
 	landingPath   string
 	landingBody   string
+	writesEnabled bool // see WithRouterWrites; MAC-filter blocking is the only write
+
+	// wanMu guards the WAN connections (domain to counter source) counted by
+	// the last accepted ConnectionCounters reading, used to reject partial
+	// readings, and the number of consecutive readings rejected since.
+	wanMu                sync.Mutex
+	lastWANSources       map[string]string
+	lastWANByServiceType bool
+	wanRejections        int
 }
+
+// huaweiWANRebaselineAfter is how many consecutive WAN readings may be rejected
+// before the current selection is accepted as the new reference. It lets
+// collection recover, after a few minutes of polls, from a WAN that the ISP
+// removed or renumbered, instead of failing until the worker restarts.
+const huaweiWANRebaselineAfter = 5
 
 type sessionDiagnostic struct {
 	responseCookies int
@@ -85,7 +97,7 @@ func (d sessionDiagnostic) String() string {
 		d.responseCookies, d.responseMeta, d.jarCookies, d.jarNames, d.sessionCookie, d.sessionUpdated)
 }
 
-func NewHuaweiAdapter(baseURL string, insecureTLS bool, username, password string) (*HuaweiAdapter, error) {
+func NewHuaweiAdapter(baseURL string, insecureTLS bool, username, password string, opts ...HuaweiAdapterOption) (*HuaweiAdapter, error) {
 	baseURL = strings.TrimRight(baseURL, "/")
 	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
 		return nil, fmt.Errorf("router address must include http:// or https://")
@@ -96,12 +108,16 @@ func NewHuaweiAdapter(baseURL string, insecureTLS bool, username, password strin
 	if err != nil {
 		return nil, fmt.Errorf("create cookie jar: %w", err)
 	}
-	return &HuaweiAdapter{
+	adapter := &HuaweiAdapter{
 		baseURL:  baseURL,
 		client:   &http.Client{Timeout: 8 * time.Second, Transport: transport, Jar: jar},
 		username: username,
 		password: password,
-	}, nil
+	}
+	for _, opt := range opts {
+		opt(adapter)
+	}
+	return adapter, nil
 }
 
 func (h *HuaweiAdapter) HasCredentials() bool {
@@ -305,51 +321,256 @@ func splitJavaScriptArgs(input string) []string {
 	return args
 }
 
+// huaweiWANCounter holds the cumulative counters of one WAN connection,
+// identified by its TR-098 domain (for example
+// InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1).
+type huaweiWANCounter struct {
+	Domain   string
+	Source   string // record type the counters came from, e.g. WanEthStats
+	Download uint64
+	Upload   uint64
+	// Err is set when the record could not be parsed. It fails the reading
+	// only if this WAN is counted, so a malformed TR-069 or VoIP record does
+	// not stop internet usage collection.
+	Err error
+}
+
+// huaweiWANSelection is the set of WAN connections counted as internet usage.
+type huaweiWANSelection struct {
+	Counters []huaweiWANCounter
+	// ByServiceType reports whether the WAN list exposed a service type for
+	// the counted connections. When false, every de-duplicated WAN was counted.
+	ByServiceType bool
+}
+
+// huaweiWANServiceTokens are the values the ONT uses in X_HW_SERVICELIST,
+// either alone or joined with "_" (for example "TR069_INTERNET").
+var huaweiWANServiceTokens = map[string]struct{}{
+	"INTERNET": {}, "TR069": {}, "VOIP": {}, "IPTV": {}, "OTHER": {},
+}
+
+// huaweiWANConnectionName matches default Huawei WAN names such as
+// "2_INTERNET_R_VID_10" or "1_TR069_VOIP_R_VID_".
+var huaweiWANConnectionName = regexp.MustCompile(`^\d+_([A-Z0-9_]+?)_[RB]_VID_`)
+
+// huaweiWANListRecord matches WAN-list constructor calls whose first argument
+// is a quoted domain, such as new WanPPP("InternetGatewayDevice...", ...).
+// Requiring a quoted first argument skips wrappers like new Array(new WanPPP(...)).
+var huaweiWANListRecord = regexp.MustCompile(`(?s)new\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*("[^"]*"|'[^']*')([^)]*)\)`)
+
 func parseHuaweiWANStats(document string) (download, upload uint64, err error) {
+	selection, err := selectHuaweiInternetWANs(document)
+	if err != nil {
+		return 0, 0, err
+	}
+	return sumHuaweiWANCounters(selection.Counters)
+}
+
+// parseHuaweiWANCounterRecords extracts one counter record per WAN domain.
+//
+// WanEthStats records are read before WaninfoStats records, each in document
+// order, and the first record seen for a domain wins. A fixed source per
+// domain keeps successive readings comparable; taking the larger of two
+// sources could switch between a 32-bit and a 64-bit counter between polls.
+//
+// Calls whose first argument is not a quoted string (function declarations or
+// script code) are not data and are ignored. A record with an empty domain is
+// an error. A record whose counters cannot be parsed is kept with Err set:
+// skipping it would shrink the total and look like a counter reset.
+func parseHuaweiWANCounterRecords(document string) ([]huaweiWANCounter, error) {
 	type counterRecord struct {
+		name          string
 		matches       [][]string
 		receivedIndex int
 		sentIndex     int
 	}
 	recordsByType := []counterRecord{
 		// WanEthStats(domain, BytesReceived, PacketsReceived, BytesSent, PacketsSent)
-		{matches: wanEthStatsCall.FindAllStringSubmatch(document, -1), receivedIndex: 1, sentIndex: 3},
+		{name: "WanEthStats", matches: wanEthStatsCall.FindAllStringSubmatch(document, -1), receivedIndex: 1, sentIndex: 3},
 		// WaninfoStats(domain, BytesSent, BytesReceived, ...)
-		{matches: wanInfoStatsCall.FindAllStringSubmatch(document, -1), receivedIndex: 2, sentIndex: 1},
+		{name: "WaninfoStats", matches: wanInfoStatsCall.FindAllStringSubmatch(document, -1), receivedIndex: 2, sentIndex: 1},
 	}
-	if len(recordsByType[0].matches) == 0 && len(recordsByType[1].matches) == 0 {
-		return 0, 0, fmt.Errorf("Huawei WAN counter records were not found")
-	}
-	var parsedRecords int
+	records := make([]huaweiWANCounter, 0)
+	seen := make(map[string]struct{})
 	for _, recordType := range recordsByType {
 		for _, match := range recordType.matches {
 			if len(match) != 2 {
 				continue
 			}
 			args := splitJavaScriptArgs(match[1])
-			if len(args) <= recordType.receivedIndex || len(args) <= recordType.sentIndex {
+			if !isJavaScriptStringLiteral(args[0]) {
 				continue
 			}
-			received, parseErr := parseHuaweiCounter(args[recordType.receivedIndex])
-			if parseErr != nil {
+			domain := normalizeHuaweiWANDomain(args[0])
+			if domain == "" {
+				return nil, fmt.Errorf("Huawei %s record has an empty WAN domain", recordType.name)
+			}
+			if _, exists := seen[domain]; exists {
 				continue
 			}
-			sent, parseErr := parseHuaweiCounter(args[recordType.sentIndex])
-			if parseErr != nil {
-				continue
-			}
-			if ^uint64(0)-download < received || ^uint64(0)-upload < sent {
-				return 0, 0, fmt.Errorf("Huawei WAN counters overflowed")
-			}
-			download += received
-			upload += sent
-			parsedRecords++
+			seen[domain] = struct{}{}
+			records = append(records, parseHuaweiWANCounter(recordType.name, domain, args,
+				recordType.receivedIndex, recordType.sentIndex))
 		}
 	}
-	if parsedRecords == 0 {
-		return 0, 0, fmt.Errorf("Huawei WAN counter records were invalid")
+	if len(records) == 0 {
+		return nil, fmt.Errorf("Huawei WAN counter records were not found")
+	}
+	return records, nil
+}
+
+// parseHuaweiWANCounter reads the received and sent byte counters at the
+// given argument positions of one stats record. Parse failures are reported
+// through the returned counter's Err.
+func parseHuaweiWANCounter(source, domain string, args []string, receivedIndex, sentIndex int) huaweiWANCounter {
+	counter := huaweiWANCounter{Domain: domain, Source: source}
+	if len(args) <= receivedIndex || len(args) <= sentIndex {
+		counter.Err = fmt.Errorf("Huawei %s record for %s has %d fields", source, domain, len(args))
+		return counter
+	}
+	received, err := parseHuaweiCounter(args[receivedIndex])
+	if err != nil {
+		counter.Err = fmt.Errorf("parse Huawei %s received bytes for %s: %w", source, domain, err)
+		return counter
+	}
+	sent, err := parseHuaweiCounter(args[sentIndex])
+	if err != nil {
+		counter.Err = fmt.Errorf("parse Huawei %s sent bytes for %s: %w", source, domain, err)
+		return counter
+	}
+	counter.Download = received
+	counter.Upload = sent
+	return counter
+}
+
+// parseHuaweiWANServiceTypes maps WAN domains to the services they carry,
+// taken from WAN-list records (WanIP/WanPPP and similar) in the same pages.
+// The X_HW_SERVICELIST value (for example "TR069_INTERNET") is preferred. The
+// field position differs between firmware builds, so it is found by its
+// value. The default connection name ("2_INTERNET_R_VID_10") is the fallback.
+func parseHuaweiWANServiceTypes(document string) map[string]map[string]struct{} {
+	services := make(map[string]map[string]struct{})
+	for _, match := range huaweiWANListRecord.FindAllStringSubmatch(document, -1) {
+		if len(match) != 4 || match[1] == "WanEthStats" || match[1] == "WaninfoStats" {
+			continue
+		}
+		domain := normalizeHuaweiWANDomain(match[2])
+		if domain == "" {
+			continue
+		}
+		if _, exists := services[domain]; exists {
+			continue
+		}
+		if found := huaweiWANServicesFromArgs(splitJavaScriptArgs(match[3])); len(found) > 0 {
+			services[domain] = found
+		}
+	}
+	return services
+}
+
+func huaweiWANServicesFromArgs(args []string) map[string]struct{} {
+	for _, arg := range args {
+		if found := huaweiWANServiceList(strings.ToUpper(parseHuaweiString(arg))); found != nil {
+			return found
+		}
+	}
+	for _, arg := range args {
+		name := huaweiWANConnectionName.FindStringSubmatch(strings.ToUpper(parseHuaweiString(arg)))
+		if len(name) != 2 {
+			continue
+		}
+		if found := huaweiWANServiceList(name[1]); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// huaweiWANServiceList returns the services in value, or nil when value is
+// not made only of known service tokens.
+func huaweiWANServiceList(value string) map[string]struct{} {
+	if value == "" {
+		return nil
+	}
+	found := make(map[string]struct{})
+	for _, token := range strings.Split(value, "_") {
+		if _, known := huaweiWANServiceTokens[token]; !known {
+			return nil
+		}
+		found[token] = struct{}{}
+	}
+	return found
+}
+
+// selectHuaweiInternetWANs returns the de-duplicated WAN counters that carry
+// internet traffic. TR-069 management, VoIP and IPTV WANs are excluded.
+func selectHuaweiInternetWANs(document string) (huaweiWANSelection, error) {
+	records, err := parseHuaweiWANCounterRecords(document)
+	if err != nil {
+		return huaweiWANSelection{}, err
+	}
+	services := parseHuaweiWANServiceTypes(document)
+	typed := false
+	for _, record := range records {
+		if _, ok := services[record.Domain]; ok {
+			typed = true
+			break
+		}
+	}
+	if !typed {
+		// The pages did not expose a service type for any counted WAN (some
+		// firmware builds omit the WAN list). Counting every de-duplicated WAN
+		// is the only option left; on single-WAN ONTs it is also correct.
+		if err := huaweiWANCountersError(records); err != nil {
+			return huaweiWANSelection{}, err
+		}
+		return huaweiWANSelection{Counters: records}, nil
+	}
+	selected := make([]huaweiWANCounter, 0, len(records))
+	for _, record := range records {
+		// A WAN with no known service type is excluded once others are typed,
+		// because it cannot be shown to carry internet traffic.
+		if _, internet := services[record.Domain]["INTERNET"]; internet {
+			selected = append(selected, record)
+		}
+	}
+	if len(selected) == 0 {
+		return huaweiWANSelection{}, fmt.Errorf("Huawei WAN list has no INTERNET connection with counters")
+	}
+	if err := huaweiWANCountersError(selected); err != nil {
+		return huaweiWANSelection{}, err
+	}
+	return huaweiWANSelection{Counters: selected, ByServiceType: true}, nil
+}
+
+// huaweiWANCountersError returns the first parse error among counters.
+func huaweiWANCountersError(counters []huaweiWANCounter) error {
+	for _, counter := range counters {
+		if counter.Err != nil {
+			return counter.Err
+		}
+	}
+	return nil
+}
+
+func sumHuaweiWANCounters(counters []huaweiWANCounter) (download, upload uint64, err error) {
+	for _, counter := range counters {
+		if ^uint64(0)-download < counter.Download || ^uint64(0)-upload < counter.Upload {
+			return 0, 0, fmt.Errorf("Huawei WAN counters overflowed")
+		}
+		download += counter.Download
+		upload += counter.Upload
 	}
 	return download, upload, nil
+}
+
+func normalizeHuaweiWANDomain(value string) string {
+	return strings.TrimSuffix(strings.TrimSpace(parseHuaweiString(value)), ".")
+}
+
+func isJavaScriptStringLiteral(value string) bool {
+	value = strings.TrimSpace(value)
+	return len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0]
 }
 
 func parseHuaweiCounter(value string) (uint64, error) {
@@ -476,66 +697,7 @@ func parseHuaweiProductName(page string) (string, error) {
 }
 
 func (h *HuaweiAdapter) Capabilities(context.Context) (Capabilities, error) {
-	return Capabilities{ConnectionCounters: true, ConnectedDevices: true, DeviceBlocking: true}, nil
-}
-
-func (h *HuaweiAdapter) BlockDevice(ctx context.Context, device DeviceBlockRequest) error {
-	if err := h.Authenticate(ctx); err != nil {
-		return err
-	}
-	if _, err := net.ParseMAC(device.MACAddress); err != nil {
-		return fmt.Errorf("invalid device MAC address: %w", err)
-	}
-	if strings.TrimSpace(device.SSIDName) == "" {
-		return fmt.Errorf("SSID name is required")
-	}
-	err := h.blockDevice(ctx, device)
-	if !errors.Is(err, ErrAuthenticationFailed) {
-		return err
-	}
-	if err := h.reauthenticate(ctx); err != nil {
-		return fmt.Errorf("renew Huawei router session: %w", err)
-	}
-	return h.blockDevice(ctx, device)
-}
-
-func (h *HuaweiAdapter) blockDevice(ctx context.Context, device DeviceBlockRequest) error {
-	page, err := h.fetchPage(ctx, huaweiWLANMACFilterPagePath)
-	if err != nil {
-		return fmt.Errorf("fetch Huawei WLAN MAC filter page: %w", err)
-	}
-	token, err := parseHuaweiPageToken(page)
-	if err != nil {
-		token, err = h.fetchLoginToken(ctx)
-		if err != nil {
-			return fmt.Errorf("fetch Huawei device-control token: %w", err)
-		}
-	}
-	form := url.Values{
-		"x.SourceMACAddress": {device.MACAddress},
-		"x.SSIDName":         {device.SSIDName},
-		"x.DeviceName":       {device.DeviceName},
-		"x.Enable":           {"1"},
-		"x.X_HW_Token":       {token},
-	}
-	if _, err := h.requestPageBodyWithReferer(ctx, http.MethodPost, huaweiWLANMACFilterSetPath, form.Encode(), huaweiWLANMACFilterPagePath); err != nil {
-		return fmt.Errorf("submit Huawei WLAN MAC filter: %w", err)
-	}
-	return nil
-}
-
-func parseHuaweiPageToken(page string) (string, error) {
-	for _, pattern := range []*regexp.Regexp{huaweiTokenInput, huaweiTokenInputReversed, huaweiTokenVariable} {
-		match := pattern.FindStringSubmatch(page)
-		if len(match) != 2 {
-			continue
-		}
-		token := strings.TrimSpace(match[1])
-		if token != "" && !strings.ContainsAny(token, "<>") {
-			return token, nil
-		}
-	}
-	return "", fmt.Errorf("write token was not found on MAC-filter page")
+	return Capabilities{ConnectionCounters: true, ConnectedDevices: true, DeviceBlocking: h.writesEnabled}, nil
 }
 
 func (h *HuaweiAdapter) ConnectionCounters(ctx context.Context) (TrafficCounters, error) {
@@ -569,11 +731,77 @@ func (h *HuaweiAdapter) connectionCounters(ctx context.Context) (TrafficCounters
 		}
 		documents = append(documents, statsPage)
 	}
-	download, upload, err := parseHuaweiWANStats(strings.Join(documents, "\n"))
+	selection, err := selectHuaweiInternetWANs(strings.Join(documents, "\n"))
+	if err != nil {
+		return TrafficCounters{}, err
+	}
+	if err := h.acceptWANSelection(selection); err != nil {
+		return TrafficCounters{}, err
+	}
+	download, upload, err := sumHuaweiWANCounters(selection.Counters)
 	if err != nil {
 		return TrafficCounters{}, err
 	}
 	return TrafficCounters{RecordedAt: time.Now(), DownloadBytes: download, UploadBytes: upload}, nil
+}
+
+// acceptWANSelection rejects a reading that lacks a WAN counted by the last
+// accepted reading, reads one from a different source record, or lost the
+// service types used to select it. Each would change the summed total in a way
+// the collector would book as a counter reset. Returning an error records a
+// failed poll instead. On success the selection becomes the new reference.
+// After huaweiWANRebaselineAfter consecutive rejections the selection is
+// accepted anyway, so a permanent WAN change does not stop collection.
+func (h *HuaweiAdapter) acceptWANSelection(selection huaweiWANSelection) error {
+	current := make(map[string]string, len(selection.Counters))
+	for _, counter := range selection.Counters {
+		current[counter.Domain] = counter.Source
+	}
+	h.wanMu.Lock()
+	defer h.wanMu.Unlock()
+	err := h.compareWANSelection(selection, current)
+	if err != nil && h.wanRejections+1 < huaweiWANRebaselineAfter {
+		h.wanRejections++
+		slog.Warn("Huawei WAN reading does not match the previous one; skipping poll",
+			"error", err, "rejections", h.wanRejections)
+		return err
+	}
+	if err != nil {
+		slog.Warn("Huawei WAN selection changed persistently; accepting it as the new reference",
+			"error", err, "rejections", h.wanRejections+1)
+	}
+	h.wanRejections = 0
+	h.lastWANSources = current
+	h.lastWANByServiceType = selection.ByServiceType
+	return nil
+}
+
+// compareWANSelection reports how the current selection differs from the last
+// accepted one. The caller must hold wanMu.
+func (h *HuaweiAdapter) compareWANSelection(selection huaweiWANSelection, current map[string]string) error {
+	if h.lastWANByServiceType && !selection.ByServiceType {
+		return fmt.Errorf("Huawei WAN service types were not found; refusing to count every WAN")
+	}
+	missing := make([]string, 0)
+	changed := make([]string, 0)
+	for domain, source := range h.lastWANSources {
+		currentSource, ok := current[domain]
+		switch {
+		case !ok:
+			missing = append(missing, domain)
+		case currentSource != source:
+			changed = append(changed, domain)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("Huawei WAN counters are missing for %s", strings.Join(missing, ", "))
+	}
+	if len(changed) > 0 {
+		sort.Strings(changed)
+		return fmt.Errorf("Huawei WAN counter source changed for %s", strings.Join(changed, ", "))
+	}
+	return nil
 }
 
 func (h *HuaweiAdapter) ConnectedDevices(ctx context.Context) ([]Device, error) {

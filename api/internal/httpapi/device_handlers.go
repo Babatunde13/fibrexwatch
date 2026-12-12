@@ -53,6 +53,10 @@ func (a *api) blockDevice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": "device blocking is unavailable for this router adapter"})
 		return
 	}
+	if !a.cfg.RouterWritesEnabled {
+		writeJSON(w, 409, map[string]string{"error": "device blocking is disabled: router writes are off (set ROUTER_WRITES_ENABLED=true to allow MAC-filter changes)"})
+		return
+	}
 	id, err := deviceID(r)
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})

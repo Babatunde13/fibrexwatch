@@ -134,7 +134,10 @@ func configuredAdapter(ctx context.Context, logger *slog.Logger, cfg config.Conf
 	case "simulated":
 		return router.NewSimulatedAdapter(), "simulated", nil
 	case "huawei-web":
-		adapter, err := router.NewHuaweiAdapter(cfg.RouterAddress, cfg.RouterInsecureTLS, cfg.RouterUsername, cfg.RouterPassword)
+		adapter, err := router.NewHuaweiAdapter(
+			cfg.RouterAddress, cfg.RouterInsecureTLS, cfg.RouterUsername, cfg.RouterPassword,
+			router.WithRouterWrites(cfg.RouterWritesEnabled),
+		)
 		if err != nil {
 			return nil, "", err
 		}
@@ -150,6 +153,7 @@ func configuredAdapter(ctx context.Context, logger *slog.Logger, cfg config.Conf
 			return nil, "", err
 		}
 		logger.Info("Huawei router session authenticated")
+		logger.Info("Huawei router writes", "enabled", cfg.RouterWritesEnabled)
 		if cfg.RouterDiscovery {
 			if err := logDiscovery(ctx, logger, adapter); err != nil {
 				return nil, "", err

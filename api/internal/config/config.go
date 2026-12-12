@@ -20,6 +20,7 @@ type Config struct {
 	RouterUsername         string
 	RouterPassword         string
 	RouterDiscovery        bool
+	RouterWritesEnabled    bool // allow ONT config changes (MAC-filter blocking); off by default
 	RouterSSIDName         string
 	Router24GHzSSIDs       []string
 	Router5GHzSSIDs        []string
@@ -62,6 +63,11 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("ROUTER_DISCOVERY must be true or false")
 	}
 
+	writesEnabled, err := strconv.ParseBool(envOrDefault("ROUTER_WRITES_ENABLED", "false"))
+	if err != nil {
+		return Config{}, fmt.Errorf("ROUTER_WRITES_ENABLED must be true or false")
+	}
+
 	username, password := os.Getenv("ROUTER_USERNAME"), os.Getenv("ROUTER_PASSWORD")
 	if (username == "") != (password == "") {
 		return Config{}, fmt.Errorf("ROUTER_USERNAME and ROUTER_PASSWORD must be set together")
@@ -92,6 +98,7 @@ func Load() (Config, error) {
 		RouterUsername:         username,
 		RouterPassword:         password,
 		RouterDiscovery:        discovery,
+		RouterWritesEnabled:    writesEnabled,
 		RouterSSIDName:         envOrDefault("ROUTER_SSID_NAME", "SSID-1"),
 		Router24GHzSSIDs:       envSliceOrDefault("ROUTER_24GHZ_SSIDS", "SSID-1,SSID1", ","),
 		Router5GHzSSIDs:        envSliceOrDefault("ROUTER_5GHZ_SSIDS", "SSID-5,SSID5", ","),
